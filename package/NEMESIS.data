@@ -1,0 +1,46 @@
+[nemesis]
+version=1.2
+id=nemesis.usb.tether
+name=YAWL USB Tether
+type=service
+package-version=0.1.3
+changelog="YAWL USB Tether branding and a new package icon"
+short-desc="Phone internet over USB on the usbtether0 interface"
+detailed-desc="Shares an Android or iPhone's internet over a USB data cable. Uses Android USB tethering or iPhone Personal Hotspot with the normal Trust prompt. Experimental Gen5W KitKat IPv4 support."
+os=any
+models=any
+favicon=icon.png
+preinstall=scripts/preinstall.sh
+preuninstall=scripts/preuninstall.sh
+
+[service.0]
+name=tether
+kind=sh
+path=svc/tether.sh
+uid=root
+mode=restart
+
+[settings]
+changed=scripts/settings-changed.sh
+read=scripts/status.sh
+
+[setting.0]
+key=enabled
+type=checkbox
+title=USB tethering
+summary=Share the connected phone's internet with the head unit.
+default=1
+
+[setting.10]
+key=store-route
+type=checkbox
+title=NEMESIS Store route
+summary=Advertise the USB connection for Store downloads and updates.
+default=1
+show-if=enabled=1
+
+[setting.20]
+key=status
+type=info
+title=Connection status
+summary=Waiting for the USB tether service.

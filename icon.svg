@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" viewBox="0 0 100 100" stroke-linejoin="round">
+  <title>YAWL USB Tether – USB symbol</title>
+  <rect x="2" y="2" width="96" height="96" rx="21" fill="#285340"/>
+  <path d="M56 9 C64 30 76 46 92 56 C81 58.5 69 59 56 58.5 Z" fill="#FFF3DC" stroke="#FFF3DC" stroke-width="2"/>
+  <path d="M29 60 V17 M29 48 L14 42 V33 M29 40 L44 34 V25" fill="none" stroke="#C5EC72"
+        stroke-width="5" stroke-linecap="round"/>
+  <path d="M29 11 L21 22 H37 Z" fill="#C5EC72" stroke="#C5EC72" stroke-width="1.5"/>
+  <circle cx="14" cy="31" r="5.4" fill="#C5EC72"/>
+  <rect x="39" y="20" width="10" height="10" rx="1.6" fill="#C5EC72"/>
+  <circle cx="29" cy="60" r="4" fill="#C5EC72"/>
+  <path d="M8 66 C34 70.5 65 69.5 93 62 C89 78 78 87 64 87 H36 C22 87 12 79 8 66 Z" fill="#C5EC72" stroke="#C5EC72" stroke-width="2"/>
+</svg>
