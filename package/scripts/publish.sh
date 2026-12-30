@@ -251,8 +251,41 @@ EOF
 }
 
 refresh_publication() {
+    local preferred backup neighbor trace= resolver
     if [ -f "$state/published" ] && verify_publication "$1" "$2"; then return 0; fi
     unpublish_default || return 1
+    [ -f "$state/dns" ] || return 2
+    if [ ! -f "$state/probes-checked" ]; then
+        trace="$state/probe-flow"
+        say "Checking the USB path from $1 via $2 at $(date '+%Y-%m-%d %H:%M:%S')"
+        ip -4 route get "$dns_primary" from "$1" oif "$iface"
+    fi
+    # A lease and a matching kernel route do not prove that the phone can
+    # reach the Internet. Check DNS over the actual USB link before making
+    # Manager use it. Prefer the second resolver if the first does not answer.
+    if "$base/bin/usb-tether" --check-dns "$1" "$dns_primary" ${trace:+"$trace"}; then
+        preferred=$dns_primary backup=$dns_secondary
+    elif "$base/bin/usb-tether" --check-dns "$1" "$dns_secondary" ${trace:+"$trace"}; then
+        preferred=$dns_secondary backup=$dns_primary
+    else
+        : > "$state/store-dns-failed"
+        say "No Store DNS answer over $iface from $dns_primary or $dns_secondary; will retry"
+        neighbor=$(ip -4 neigh show to "$2" dev "$iface" 2>/dev/null)
+        say "USB gateway $2 neighbor: ${neighbor:-no entry}"
+        if [ -n "$trace" ]; then
+            : > "$state/probes-checked"
+            for resolver in "$dns_primary" "$dns_secondary"; do
+                "$base/bin/usb-tether" --check-tcp "$1" "$resolver" "$trace"
+            done
+        fi
+        filter -n -v -x -L "$input_chain"
+        return 2
+    fi
+    : > "$state/probes-checked"
+    rm -f "$state/store-dns-failed"
+    ndc_ok setifdns "$iface" '' "$preferred" "$backup" || return 2
+    ndc_ok flushif "$iface" >/dev/null 2>&1
+    say "Store DNS answered over $iface via $preferred"
     publish_default "$1" "$2" && return 0
     unpublish_default || return 1
     say 'Store route unavailable on this routing configuration. USB app routing is active.'

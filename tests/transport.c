@@ -21,7 +21,70 @@ static void frame(unsigned char *dst) {
     dst[12] = 0x08;
 }
 
+static void test_dns_reply(void) {
+    const unsigned char query[] = {0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+                                   1, 'a', 0, 0, 1, 0, 1};
+    unsigned char reply[sizeof(query) + 16];
+    memcpy(reply, query, sizeof(query));
+    memset(reply + sizeof(query), 0, sizeof(reply) - sizeof(query));
+    reply[2] = 0x81;
+    reply[3] = 0x80;
+    reply[7] = 1;
+    assert(dns_answer(reply, sizeof(reply), query, sizeof(query)));
+    assert(!dns_answer(reply, sizeof(query), query, sizeof(query)));
+    reply[3] = 0x83;  // NXDOMAIN.
+    assert(!dns_answer(reply, sizeof(reply), query, sizeof(query)));
+    reply[3] = 0x80;
+    reply[2] |= 2;  // Truncated response.
+    assert(!dns_answer(reply, sizeof(reply), query, sizeof(query)));
+    reply[2] = 0x81;
+    reply[0] ^= 1;
+    assert(!dns_answer(reply, sizeof(reply), query, sizeof(query)));
+}
+
+static void test_probe_trace(void) {
+    unsigned char bytes[ETH_HEADER + 40] = {0};
+    bytes[12] = 0x08;
+    unsigned char *ip = bytes + ETH_HEADER;
+    ip[0] = 0x45;
+    ip[3] = 28;
+    ip[9] = IPPROTO_UDP;
+    memcpy(ip + 16, "\x01\x01\x01\x01", 4);
+    unsigned char *payload = ip + 20;
+    memcpy(payload, "\xc3\x50\x00\x35", 4);  // Local port 50000, DNS port 53.
+    struct probe_packet probe;
+    assert(parse_probe_packet(bytes, ETH_HEADER + 28, true, &probe));
+    assert(probe.local_port == 50000 && probe.peer_port == 53);
+    assert(!parse_probe_packet(bytes, ETH_HEADER + 27, true, &probe));
+    assert(!parse_probe_packet(bytes, ETH_HEADER + 28, false, &probe));
+
+    char path[] = "/tmp/yawl-probe-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(dprintf(fd, "%u 50000 53\n", 0x01010101u) > 0);
+    close(fd);
+    probe_marker = path;
+    assert(trace_packet(bytes, ETH_HEADER + 28, true, &probe));
+    payload[1]++;
+    assert(!trace_packet(bytes, ETH_HEADER + 28, true, &probe));
+
+    ip[3] = 40;
+    ip[9] = IPPROTO_TCP;
+    memcpy(ip + 12, "\x08\x08\x08\x08", 4);
+    memcpy(payload, "\x01\xbb\xc3\x50", 4);  // HTTPS reply to the probe socket.
+    payload[13] = 0x12;
+    assert(parse_probe_packet(bytes, sizeof(bytes), false, &probe));
+    assert(probe.local_port == 50000 && probe.peer_port == 443 && probe.tcp_flags == 0x12);
+    assert(!trace_packet(bytes, sizeof(bytes), false, &probe));
+    ip[7] = 1;  // Non-initial IP fragment.
+    assert(!parse_probe_packet(bytes, sizeof(bytes), false, &probe));
+    probe_marker = NULL;
+    unlink(path);
+}
+
 int main(void) {
+    test_dns_reply();
+    test_probe_trace();
     int sink[2];
     assert(pipe2(sink, O_NONBLOCK) == 0);
     struct link link = {.tap = sink[1]};

@@ -8,6 +8,8 @@ source_pref=17709
 public_pref=17710
 input_chain=NTETH_IN
 iface=usbtether0
+dns_primary=1.1.1.1
+dns_secondary=8.8.8.8
 shift 2
 
 say() { echo "YAWL USB Tether: $*"; }
@@ -40,10 +42,15 @@ firewall() {
 
 filter() { firewall iptables "$@"; }
 
+allow_replies() {
+    filter "$1" "$input_chain" -d "$2/32" -m state --state ESTABLISHED,RELATED -j ACCEPT
+}
+
 . "$base/scripts/publish.sh" || exit 1
 
 down() {
     [ -d "$state" ] || return 0
+    rm -f "$state/store-dns-failed" "$state/probe-flow" "$state/probes-checked"
     local boot fail=0 address rules listing
     boot=$(cat /proc/sys/kernel/random/boot_id) || return 1
     if [ "$boot" != "$(cat "$state/boot" 2>/dev/null)" ]; then
@@ -106,7 +113,8 @@ live() {
     case " $selected " in *" dev $iface "*) ;; *) return 1 ;; esac
     current=$("$base/bin/usb-tether" --prefixes) || return 1
     [ "$current" = "$(cat "$state/prefixes")" ] || return 1
-    filter -C INPUT -i "$iface" -j "$input_chain" >/dev/null 2>&1
+    filter -C INPUT -i "$iface" -j "$input_chain" >/dev/null 2>&1 &&
+        allow_replies -C "$1" >/dev/null 2>&1
 }
 
 up() {
@@ -149,16 +157,22 @@ up() {
     done
 
     : > "$state/filter" || return 1
+    # This chain is reached only from the package's TAP. Accept tracked replies
+    # here, because the factory INPUT chains can drop traffic on unknown interfaces.
     filter -N "$input_chain" &&
         filter -A "$input_chain" -p udp --sport 67 --dport 68 -j RETURN &&
-        filter -A "$input_chain" -d "$address/32" -m state --state ESTABLISHED,RELATED -j RETURN &&
+        allow_replies -A "$address" &&
         filter -A "$input_chain" -j DROP &&
         filter -I INPUT 1 -i "$iface" -j "$input_chain" || return 1
     ip -4 rule add pref "$source_pref" from "$address/32" lookup "$source_table" &&
         ip -4 rule add pref "$public_pref" lookup "$public_table" &&
         live "$address" "$gateway" || return 1
 
-    ndc_ok setifdns "$iface" '' "$@" || return 1
+    # KitKat's DNS proxy sends from an unbound address. A private resolver
+    # advertised by the phone can follow an existing vehicle route. Use the
+    # same public resolvers as YAWL AA Tunnel, through the public USB policy.
+    say "DHCP DNS: $*; using $dns_primary and $dns_secondary over USB"
+    ndc_ok setifdns "$iface" '' "$dns_primary" "$dns_secondary" || return 1
     # KitKat shipped both clear syntaxes. Probe with an unused UID range before
     # claiming the actual mapping, so cleanup has the right form after a restart.
     ndc_ok clearifaceforuidrange "$iface" 2147483646 2147483646 >/dev/null
@@ -172,6 +186,7 @@ up() {
         else ndc_ok clearifaceforuidrange 0 19999; fi
         return 1
     fi
+    ndc_ok flushif "$iface" >/dev/null 2>&1
     say "IPv4 active on $iface ($address/$bits via $gateway)"
 }
 

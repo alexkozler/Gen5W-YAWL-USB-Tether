@@ -27,6 +27,8 @@ read_connection_status() {
         status='IPv4 active. Store route published.'
     elif [ "$store_enabled" = 0 ]; then
         status='IPv4 active. Store route is off.'
+    elif [ -f "$runtime/store-dns-failed" ]; then
+        status='USB connected. DNS over USB did not answer.'
     else
         status='IPv4 active. Store route unavailable.'
     fi

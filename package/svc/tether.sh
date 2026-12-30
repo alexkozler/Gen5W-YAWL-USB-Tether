@@ -72,7 +72,7 @@ mkdir -p "$runtime" "$base/pairing" || exit 1
 chmod 0700 "$runtime" "$base/pairing" || exit 1
 chmod 0755 "$usb" "$dhcp" "$mux" "$base/scripts/lease.sh" || exit 1
 while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done
-echo 'YAWL USB Tether 0.1.3 ready.'
+echo 'YAWL USB Tether 0.1.6 ready.'
 
 while :; do
     if ! /system/bin/sh "$network" "$base" down; then sleep 5; continue; fi
@@ -109,7 +109,7 @@ while :; do
         sleep 8
         continue
     fi
-    "$usb" --link &
+    "$usb" --link "$runtime/probe-flow" &
     link_pid=$!
     while kill -0 "$link_pid" 2>/dev/null && [ ! -e "/sys/class/net/$iface" ]; do
         refresh_settings

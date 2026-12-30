@@ -45,6 +45,7 @@ struct link {
 };
 
 static volatile sig_atomic_t stopping;
+static const char *probe_marker;
 
 static void stop(int sig) {
     (void)sig;
@@ -67,6 +68,64 @@ static void write16(unsigned char *p, unsigned val) {
 static void write32(unsigned char *p, uint32_t val) {
     write16(p, val);
     write16(p + 2, val >> 16);
+}
+
+struct probe_packet {
+    struct in_addr peer;
+    unsigned local_port, peer_port, tcp_flags;
+};
+
+static unsigned network16(const unsigned char *p) {
+    return (unsigned)p[0] << 8 | p[1];
+}
+
+static bool parse_probe_packet(const unsigned char *packet, unsigned size, bool outbound,
+                               struct probe_packet *probe) {
+    if (size < ETH_HEADER + 20 || network16(packet + 12) != 0x0800) return false;
+    const unsigned char *ip = packet + ETH_HEADER;
+    unsigned header = (ip[0] & 15) * 4;
+    unsigned length = network16(ip + 2);
+    if ((ip[0] >> 4) != 4 || header < 20 || length < header || length > size - ETH_HEADER ||
+        (network16(ip + 6) & 0x1fff)) return false;
+    const unsigned char *peer = ip + (outbound ? 16 : 12);
+    // Restrict traces to the two public endpoints used by the built-in probes.
+    if (read32(peer) != 0x01010101 && read32(peer) != 0x08080808) return false;
+    const unsigned char *payload = ip + header;
+    unsigned port_offset = outbound ? 2 : 0;
+    unsigned peer_port = length >= header + 4 ? network16(payload + port_offset) : 0;
+    bool dns = ip[9] == IPPROTO_UDP && peer_port == 53 && length >= header + 8;
+    bool tcp = ip[9] == IPPROTO_TCP && peer_port == 443 && length >= header + 20;
+    if (!dns && !tcp) return false;
+    memcpy(&probe->peer, peer, sizeof(probe->peer));
+    probe->local_port = network16(payload + (2 - port_offset));
+    probe->peer_port = peer_port;
+    probe->tcp_flags = tcp ? payload[13] : 0;
+    return true;
+}
+
+static bool trace_packet(const unsigned char *packet, unsigned size, bool outbound,
+                         struct probe_packet *probe) {
+    if (!probe_marker || !parse_probe_packet(packet, size, outbound, probe)) return false;
+    FILE *marker = fopen(probe_marker, "r");
+    if (!marker) return false;
+    unsigned address, local_port, peer_port;
+    int fields = fscanf(marker, "%u %u %u", &address, &local_port, &peer_port);
+    fclose(marker);
+    return fields == 3 && address == ntohl(probe->peer.s_addr) &&
+           local_port == probe->local_port && peer_port == probe->peer_port;
+}
+
+static void report_trace(const char *direction, const struct probe_packet *probe,
+                         const char *result, int bytes, unsigned expected) {
+    char address[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &probe->peer, address, sizeof(address));
+    if (probe->peer_port == 443) {
+        printf("USB probe %s TCP %s:443 local-port=%u flags=0x%02x %s (%d/%u bytes)\n",
+               direction, address, probe->local_port, probe->tcp_flags, result, bytes, expected);
+    } else {
+        printf("USB probe %s DNS %s:53 local-port=%u %s (%d/%u bytes)\n",
+               direction, address, probe->local_port, result, bytes, expected);
+    }
 }
 
 static bool is_apple(const struct libusb_device_descriptor *d) {
@@ -313,10 +372,12 @@ failed:
 }
 
 static void deliver(struct link *l, const unsigned char *packet, unsigned size) {
-    if (size >= ETH_HEADER && size <= FRAME_MAX &&
-        (packet[12] != 0x86 || packet[13] != 0xdd) &&
-        write(l->tap, packet, size) == (ssize_t)size)
-        atomic_store(&l->received, true);
+    if (size < ETH_HEADER || size > FRAME_MAX || (packet[12] == 0x86 && packet[13] == 0xdd)) return;
+    struct probe_packet probe;
+    bool traced = trace_packet(packet, size, false, &probe);
+    ssize_t bytes = write(l->tap, packet, size);
+    if (traced) report_trace("RX", &probe, bytes >= 0 ? "TAP write" : strerror(errno), (int)bytes, size);
+    if (bytes == (ssize_t)size) atomic_store(&l->received, true);
 }
 
 static void receive_ncm(struct link *l, const unsigned char *bytes, unsigned size) {
@@ -420,8 +481,11 @@ static bool send_frame(struct link *l, const unsigned char *packet, unsigned siz
         memcpy(wire + offset, packet, size);
         tx = wire;
     }
-    int count;
+    struct probe_packet probe;
+    bool traced = trace_packet(packet, size, true, &probe);
+    int count = 0;
     int rc = libusb_bulk_transfer(l->usb, l->output, (unsigned char *)tx, length, &count, 1000);
+    if (traced) report_trace("TX", &probe, rc == 0 ? "USB write" : libusb_error_name(rc), count, length);
     if (rc == 0 && l->protocol == ECM && length % l->out_packet == 0)
         rc = libusb_bulk_transfer(l->usb, l->output, wire, 0, &count, 1000);
     // Before iPhone trust has been accepted, or with hotspot disabled, the phone
@@ -590,12 +654,137 @@ static int prefixes(void) {
     return 0;
 }
 
+static bool dns_answer(const unsigned char *reply, size_t len,
+                       const unsigned char *query, size_t query_len) {
+    // A successful response echoes the transaction ID and question and has
+    // at least one answer. A truncated or error response does not prove DNS.
+    return len >= query_len + 12 && !memcmp(reply, query, 2) &&
+           (reply[2] & 0xfa) == 0x80 && (reply[3] & 0x0f) == 0 &&
+           reply[4] == 0 && reply[5] == 1 && (reply[6] || reply[7]) &&
+           !memcmp(reply + 12, query + 12, query_len - 12);
+}
+
+static void mark_probe(const char *path, int fd, const struct sockaddr_in *peer) {
+    if (!path) return;
+    struct sockaddr_in local;
+    socklen_t len = sizeof(local);
+    if (getsockname(fd, (struct sockaddr *)&local, &len) < 0) {
+        perror("USB probe local port");
+        return;
+    }
+    FILE *marker = fopen(path, "w");
+    if (!marker) {
+        perror("USB probe marker");
+        return;
+    }
+    fprintf(marker, "%u %u %u\n", ntohl(peer->sin_addr.s_addr), ntohs(local.sin_port), ntohs(peer->sin_port));
+    if (fclose(marker) != 0) perror("USB probe marker");
+    printf("USB probe to %s:%u uses local port %u\n", inet_ntoa(peer->sin_addr),
+           ntohs(peer->sin_port), ntohs(local.sin_port));
+}
+
+static int probe_socket(int type, const struct sockaddr_in *source) {
+    int fd = socket(AF_INET, type | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        perror("USB probe open socket");
+        return -1;
+    }
+    if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, IFACE, sizeof(IFACE)) < 0)
+        perror("USB probe bind to " IFACE);
+    else if (bind(fd, (const struct sockaddr *)source, sizeof(*source)) < 0)
+        perror("USB probe bind to leased address");
+    else return fd;
+    close(fd);
+    return -1;
+}
+
+static int check_dns(const char *source_ip, const char *server_ip, const char *trace) {
+    struct sockaddr_in source = {.sin_family = AF_INET};
+    struct sockaddr_in server = {.sin_family = AF_INET, .sin_port = htons(53)};
+    if (inet_pton(AF_INET, source_ip, &source.sin_addr) != 1 ||
+        inet_pton(AF_INET, server_ip, &server.sin_addr) != 1) return 2;
+    unsigned char query[] = {
+        0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+        6, 'p', 'o', 'r', 't', 'a', 'l', 4, 'x', 'w', 't', 'k',
+        5, 'c', 'l', 'o', 'u', 'd', 0, 0, 1, 0, 1
+    };
+    int random_fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (random_fd < 0) return 2;
+    ssize_t random_size = read(random_fd, query, 2);
+    close(random_fd);
+    if (random_size != 2) return 2;
+
+    int fd = probe_socket(SOCK_DGRAM, &source);
+    if (fd < 0) return 2;
+    mark_probe(trace, fd, &server);
+    const char *operation = "connect UDP socket";
+    if (connect(fd, (const struct sockaddr *)&server, sizeof(server)) < 0) goto socket_error;
+    operation = "send query";
+    if (send(fd, query, sizeof(query), 0) < 0) goto socket_error;
+
+    struct pollfd waiting = {.fd = fd, .events = POLLIN};
+    operation = "wait for reply";
+    int ready = poll(&waiting, 1, 1500);
+    if (ready < 0) goto socket_error;
+    int result = 1;
+    if (ready == 0) {
+        fprintf(stderr, "Store DNS %s: timed out waiting for a reply\n", server_ip);
+    } else {
+        unsigned char reply[1232];
+        operation = "receive reply";
+        ssize_t size = recv(fd, reply, sizeof(reply), MSG_DONTWAIT);
+        if (size < 0) goto socket_error;
+        if (dns_answer(reply, (size_t)size, query, sizeof(query))) result = 0;
+        else fprintf(stderr, "Store DNS %s: received a reply without a usable answer\n", server_ip);
+    }
+    close(fd);
+    if (trace) unlink(trace);
+    return result;
+
+socket_error:
+    fprintf(stderr, "Store DNS %s: %s: %s\n", server_ip, operation, strerror(errno));
+    close(fd);
+    if (trace) unlink(trace);
+    return 1;
+}
+
+static int check_tcp(const char *source_ip, const char *server_ip, const char *trace) {
+    struct sockaddr_in source = {.sin_family = AF_INET};
+    struct sockaddr_in server = {.sin_family = AF_INET, .sin_port = htons(443)};
+    if (inet_pton(AF_INET, source_ip, &source.sin_addr) != 1 ||
+        inet_pton(AF_INET, server_ip, &server.sin_addr) != 1) return 2;
+    int fd = probe_socket(SOCK_STREAM | SOCK_NONBLOCK, &source);
+    if (fd < 0) return 2;
+    mark_probe(trace, fd, &server);
+
+    int error = 0;
+    if (connect(fd, (const struct sockaddr *)&server, sizeof(server)) != 0) {
+        error = errno;
+        if (error == EINPROGRESS) {
+            struct pollfd waiting = {.fd = fd, .events = POLLOUT};
+            int ready = poll(&waiting, 1, 1800);
+            socklen_t length = sizeof(error);
+            if (ready < 0) error = errno;
+            else if (ready == 0) error = ETIMEDOUT;
+            else if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0) error = errno;
+        }
+    }
+    close(fd);
+    if (trace) unlink(trace);
+    printf("USB TCP %s:443: %s\n", server_ip, error ? strerror(error) : "connected");
+    return error != 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc == 2 && !strcmp(argv[1], "--prefixes")) return prefixes();
     if (argc >= 5 && !strcmp(argv[1], "--lease")) return lease(argc, argv);
+    if ((argc == 4 || argc == 5) && !strcmp(argv[1], "--check-dns"))
+        return check_dns(argv[2], argv[3], argc == 5 ? argv[4] : NULL);
+    if (argc == 5 && !strcmp(argv[1], "--check-tcp")) return check_tcp(argv[2], argv[3], argv[4]);
     if (argc == 2 && !strcmp(argv[1], "--apple-present")) return scan(true);
-    if (argc == 2 && !strcmp(argv[1], "--link")) {
+    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--link")) {
+        if (argc == 3) probe_marker = argv[2];
         struct sigaction sa = {.sa_handler = stop};
         sigemptyset(&sa.sa_mask);
         sigaction(SIGINT, &sa, NULL);
@@ -604,7 +793,7 @@ int main(int argc, char **argv) {
         if (prctl(PR_SET_PDEATHSIG, SIGTERM) < 0 || getppid() != parent || parent == 1) return 2;
         return scan(false);
     }
-    fprintf(stderr, "Usage: %s --link | --apple-present | --prefixes | --lease ip gateway mask [dns...]\n",
-            argv[0]);
+    fprintf(stderr, "Usage: %s --link [probe-file] | --apple-present | --prefixes | --lease ip gateway mask [dns...]"
+            " | --check-dns source-ip server-ip [probe-file] | --check-tcp source-ip server-ip probe-file\n", argv[0]);
     return 2;
 }
