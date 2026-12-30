@@ -3,10 +3,10 @@ version=1.2
 id=nemesis.usb.tether
 name=YAWL USB Tether
 type=service
-package-version=0.1.6
-changelog="Trace USB DNS and TCP probes when Store DNS fails"
+package-version=0.2.1
+changelog="iPhone: the car no longer takes it for wired CarPlay"
 short-desc="Phone internet over USB on the usbtether0 interface"
-detailed-desc="Shares an Android or iPhone's internet over a USB data cable. Uses Android USB tethering or iPhone Personal Hotspot with the normal Trust prompt. Experimental Gen5W KitKat IPv4 support."
+detailed-desc="Shares the internet of an Android phone or iPhone over a USB data cable, with the phone's own USB tethering or Personal Hotspot. The phone's plan has to include hotspot use. IPv4 only. Experimental."
 os=any
 models=any
 favicon=icon.png
@@ -36,6 +36,14 @@ key=store-route
 type=checkbox
 title=NEMESIS Store route
 summary=Advertise the USB connection for Store downloads and updates.
+default=1
+show-if=enabled=1
+
+[setting.15]
+key=iphone
+type=checkbox
+title=iPhone: internet instead of wired CarPlay
+summary=Counts from the next time it is plugged in. Wireless CarPlay stays.
 default=1
 show-if=enabled=1
 

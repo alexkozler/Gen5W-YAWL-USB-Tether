@@ -1,4 +1,4 @@
 #!/system/bin/sh
-export PATH=/sbin:/vendor/bin:/system/sbin:/system/bin:/system/xbin
+# Waits for the service's own cleanup, and does what that has left.
 base=/data/nemesis/apps/nemesis.usb.tether
-exec /system/bin/sh "$base/scripts/network.sh" "$base" down
+exec "$base/bin/usb-tether" --down "$base"

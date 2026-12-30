@@ -2,66 +2,83 @@
 
 <img src="icon.svg" width="96" alt="YAWL USB Tether icon">
 
-Experimental USB internet sharing for the 32-bit ARM Gen5W head unit running Android 4.4.2. The package creates the temporary Ethernet interface `usbtether0`. The phone uses its built-in hotspot settings, so there is no companion app.
+Gives a Gen5W head unit (Android 4.4.2, 32-bit ARM) the internet of a phone on a USB cable. The phone uses its own USB tethering or Personal Hotspot, no app is needed on it. Experimental.
 
 [Download YAWL USB Tether](https://github.com/alexkozler/Gen5W-YAWL-USB-Tether/releases)
 
 ## Install and connect
 
-1. Install `nemesis.usb.tether-0.1.6.zip` in NEMESIS, or extract `YAWL-USB-Tether-0.1.6-USB.zip` to the root of a FAT32 or exFAT USB drive and install from the drive. Version 0.1.6 updates an existing USB Tether installation under the same package ID.
-2. On Android, connect a USB data cable to the head unit and enable **USB tethering** in the phone's hotspot settings. The package accepts RNDIS, CDC NCM using NTB16, and CDC Ethernet.
-3. On iPhone, enable **Personal Hotspot** and **Allow Others to Join**, then connect and unlock the phone. Tap **Trust** if the iPhone asks whether to trust the head unit. The package stores that host pairing locally in its private data directory. [Apple’s USB hotspot instructions](https://support.apple.com/en-us/111785)
-4. In NEMESIS **Services**, look for **YAWL USB Tether**. The service log records when an IPv4 lease is active on `usbtether0` and when the NEMESIS Store default route is published. Open **Store** to test the connection. Unplug the phone, switch off tethering, or stop the service to end the connection.
+1. Install the `nemesis.usb.tether` package in NEMESIS. Or extract the `YAWL-USB-Tether-…-USB.zip` archive to the root of a FAT32 or exFAT USB drive and install from the drive.
+2. Android: connect the phone to the head unit's data USB port, then turn on **USB tethering** in its hotspot settings.
+3. iPhone: turn on **Personal Hotspot** and **Allow Others to Join**, connect and unlock the phone, and tap **Trust** if it asks. [Apple's instructions](https://support.apple.com/en-us/111785)
 
-For the first vehicle test, use the head unit's data USB port while parked and stop any active YAWL AA Tunnel link. Test wired projection and USB tethering separately on that port. The phone chooses its USB functions, and some combinations of projection and tethering are unavailable.
+The phone's plan has to include hotspot use. Without it the phone still connects, but the carrier drops everything that comes from the head unit. Turning on USB tethering with a computer and the phone's Wi-Fi off shows whether yours works.
 
-## Package settings
+The car's own internet connection stays in use until the phone has shown that it passes internet on. It is back when the phone is unplugged, when its internet stops answering, or when the service is stopped.
 
-On NEMESIS 1.18.0, open **My Packages → YAWL USB Tether**.
+A Gen5W head unit takes every iPhone on the cable for wired CarPlay, and then the iPhone cannot share its internet. While this package is on, it does not. Wireless CarPlay works as before. An iPhone that was plugged in while the package was installed has to be unplugged once.
 
-- **USB tethering** turns USB detection and routing on or off. Turning it off releases the USB link and clears the package's routes and DNS mapping.
-- **NEMESIS Store route** publishes the USB default for Store downloads and update checks. Turning it off withdraws that default while keeping the existing USB link and app routing active.
-- **Connection status** updates as the service waits for a phone or a lease, starts IPv4 routing, and publishes the Store route. Reopening the package page refreshes the status if the service was stopped in Services.
+USB tethering and YAWL AA Tunnel both take over the head unit's internet. Stop the tunnel's link to use USB. A phone decides which USB functions it combines, so tethering may not be available during wired projection.
 
-Both switches default to on. A service stopped explicitly in **Services** can be started there again. NEMESIS 1.17.4 uses the default settings and its existing Services and Logs pages. [NEMESIS Package Settings](https://github.com/xwtk/hmg_nemesis/wiki/Package-Settings)
+## Settings
 
-The NEMESIS 1.18.0 Manager page was tested on the KitKat emulator with a simulated USB link. The Store switch changed publication without reconnecting the link. The USB switch tore down and restored the link, and Reset restored both defaults.
+On NEMESIS 1.18 or later, open **My Packages → YAWL USB Tether**.
 
-## KitKat integration
+- **USB tethering** turns everything on or off.
+- **NEMESIS Store route** lets the Store load and check for updates over the phone.
+- **iPhone: internet instead of wired CarPlay** decides what an iPhone on the cable is for. It counts from the next time it is plugged in.
+- **Connection status** shows what the service is doing.
 
-The package uses a USB host process and Linux TAP, so it can work on Gen5W firmware that lacks RNDIS, CDC NCM, and `ipheth` host drivers. The vehicle kernel still needs USB device access and TAP support. The USB process claims only the Ethernet interfaces and leaves interfaces already claimed by a driver alone. For iPhone, a private `usbmuxd` handles user-approved pairing. It selects a configuration with Apple USB Ethernet without detaching a kernel driver. Apple's regular tethering format uses raw Ethernet for transmit and may use Apple NCM for receive. [Linux ipheth driver](https://github.com/torvalds/linux/blob/master/drivers/net/usb/ipheth.c), [usbmuxd](https://github.com/libimobiledevice/usbmuxd)
+All switches are on by default, and always on with older versions of NEMESIS.
 
-The package obtains IPv4 by DHCP and uses policy routes to send public IPv4 over the phone. It configures KitKat's `netd` resolver for UIDs 0–19999 with the same public DNS servers as YAWL AA Tunnel, 1.1.1.1 and 8.8.8.8. This lets connected and private vehicle destinations keep their existing routes, including when a phone advertises a private DNS address. It removes its policy, input filter and DNS mapping on disconnect or stop. It supports IPv4. Apps that require an Android framework network or bind to a particular network can behave differently from ordinary sockets.
+## If it does not work
 
-Version 0.1.1 uses the `usb` interface prefix that NEMESIS Manager 1.17.4 and 1.18.0 recognize. The separate name leaves `tether` available to wireless projection packages that use it for an external adapter. [Wireless Projection firewall](https://github.com/xwtk/wireless.projection/blob/31eed72ae692f4b7e3691334266ecb17abf7b1b0/svc/fw.sh)
-
-With an active lease, the service can publish a temporary main-table default for the Store and updates. It follows YAWL AA Tunnel's approach by preserving the original routes in a fallback table and keeping Manager traffic off the built-in modem while the USB default is visible. It removes the advertised default and its private rules on disconnect, and withdraws the default if it cannot confirm the stock routes and modem guards. When publication is unavailable, the service log reports that app routing is still active. [YAWL AA Tunnel](https://github.com/alexkozler/Gen5W-YAWL-AA-Tunnel)
-
-## Diagnostics
+| Status | What to do |
+|---|---|
+| Waiting for a USB tethering connection | Turn tethering on after plugging in. Use a data cable and the data USB port. |
+| iPhone detected | Unlock it, tap Trust if it asks, and turn on Personal Hotspot. |
+| The car uses the iPhone for wired CarPlay | Unplug it and plug it in again. |
+| The phone passes on no internet | Turn on mobile data. Check that the plan includes hotspot. |
+| Store route unavailable | Apps are online over the phone. The log says why the Store is not. |
 
 ```sh
-nemesis service status nemesis.usb.tether/tether
 nemesis log service nemesis.usb.tether/tether
-ip -4 addr show dev usbtether0
-ip -4 route get 1.1.1.1
-ip -4 route show table main
 ip -4 rule show
+ip -4 route show table main
 ```
 
-A USB transport with no IPv4 lease usually means tethering is off, iPhone trust is pending, or that USB configuration is already in use. On Android, turn on mobile data and choose **USB tethering** after plugging the cable in. On iPhone, unlock the phone and open Personal Hotspot. If the phone reports a trust prompt but the link stays unavailable, unplug and reconnect after accepting it. A live vehicle run with each type of phone is required to verify USB enumeration, carrier-provided internet and coexistence with projection on the target firmware.
+## How it works
 
-For a Store test, the Manager's `/data/nemesis/logs/manager/network.log` should report `allowed` with `iface=usbtether0` when built-in modem use is off and the Store default has been published.
+The head unit's kernel has no drivers for tethering. `bin/usb-tether` speaks RNDIS, CDC NCM (NTB16), CDC ECM and Apple's USB Ethernet itself, through libusb, and joins the phone to the temporary interface `usbtether0`. It leaves USB interfaces alone that a kernel driver uses. For an iPhone, a private `usbmuxd` takes care of the Trust prompt.
 
-Before publishing the Store route, the service checks that a public resolver returns an answer for the Store hostname on a socket bound to `usbtether0`. Version 0.1.5 explicitly accepts tracked replies arriving on that interface for the leased address. If neither resolver returns an answer, the service logs the DNS probe result, the USB gateway's neighbor state, and the tether input rule counters before retrying. Android chooses the phone's tethering upstream. Testing USB tethering with phone Wi-Fi off can isolate the cellular path. [Pixel tethering help](https://support.google.com/pixelphone/answer/2812516)
+The car's `IpodUsbdeviceManager` tells each iPhone to become the USB host, which wired CarPlay needs. It asks the property `persist.ium.support` first, each time, and sets `sys.usb.serial` right after that. The service answers `none` as soon as the kernel reports an iPhone, and puts the old value back once the car has asked. It does not stay changed, because the car's menus look there for CarPlay too.
 
-Version 0.1.6 traces the first Store DNS check for each USB lease. If both public DNS checks fail, it also tests TCP port 443 on the same two IP addresses. `USB probe TX` records the result of a USB write, and `USB probe RX` records a reply handed to the head unit's TAP interface. The trace matches the probe sockets and records packet metadata without saving payloads.
+The service sleeps until the kernel or Android reports something: a USB device, a frame, a lease, a changed route, a property. Three things have no event and are timed: trying again after a failure, a phone whose internet has not answered for 10 seconds, and an iPhone's hotspot, which has to be asked every 3 seconds whether it is still on.
 
-The Android 4.4.2 emulator verified route publication, a separate `tether` interface, route refresh, and cleanup after unplug. The emulator lacks the firewall owner match, so that test used a firewall fixture. A separate Linux network namespace test verified that the actual owner rules blocked Manager UID traffic on the simulated modem over IPv4 and IPv6. Manager's network check from versions 1.17.4 and 1.18.0 accepted the published emulator route with built-in modem use disabled. Store access over an actual phone connection still needs a vehicle test.
+`scripts/network.sh` makes the routes. It compares what is there with what should be and writes only the difference, so that a change in the car, such as its Wi-Fi coming up, does not interrupt anything.
 
-The ARMv7 binaries started under emulation. Host packet tests exercised RNDIS, CDC NCM and Apple's NCM receive framing and rejected malformed frames.
+- An address rule (17709, table 200) lets only the package itself use the phone, for the check whether 1.1.1.1 or 8.8.8.8 answers.
+- After that, a rule for all public IPv4 of the head unit (17710, table 201) follows, and netd sends the apps' DNS to these two resolvers. Private networks and those of the car are left out. Devices on the car's hotspot keep the car's modem.
+- For the Store, NEMESIS Manager has to see the phone as the first default route of the main table. The original routes are kept in table 202, which is asked before it. While Manager sees the phone, it cannot use the car's modem.
+
+NEMESIS ends a service 0.2 seconds after asking it to stop. A second process therefore waits for the end of the service, however it comes, and takes everything down.
+
+Only IPv4 is supported. An app that insists on an Android network or on one interface does not notice the phone.
 
 ## Build and test
 
-Run `python build.py` from this directory with Docker in Linux container mode. It builds static ARMv7 executables and writes both install archives under `dist/`. The project also includes a host smoke test for RNDIS and NCM framing and DHCP lease validation. Run `tools/test-native.sh` inside the build image with this directory mounted at `/work`, after the native build has populated `build/linux/sources`.
+`python build.py` needs Docker with Linux containers. It builds the static ARMv7 programs and writes both archives to `dist/`.
 
-See [third-party sources and licenses](THIRD-PARTY.md). The package's own code is under [AGPL-3.0](LICENSE).
+The tests run after that. They use a pretend phone on the kernel's virtual USB port (`vhci_hcd`, which Docker Desktop's kernel has) and KitKat's own shell and `ip`, from the system image `system-images;android-19;google_apis;x86` of the Android SDK. For their duration, the kernel's drivers do not pick up new USB devices.
+
+```sh
+docker build --target test -t nemesis-usb-tether-test tools
+docker run --rm --network none --privileged -v "$PWD:/work" -v "/path/to/system.img:/system.img:ro" \
+    nemesis-usb-tether-test sh /work/tests/run.sh
+```
+
+## Credits
+
+The routes and the Store route build on [YAWL AA Tunnel](https://github.com/alexkozler/Gen5W-YAWL-AA-Tunnel). The USB protocols follow Linux's [RNDIS](https://github.com/torvalds/linux/blob/master/drivers/net/usb/rndis_host.c), [CDC NCM](https://github.com/torvalds/linux/blob/master/drivers/net/usb/cdc_ncm.c) and [ipheth](https://github.com/torvalds/linux/blob/master/drivers/net/usb/ipheth.c) drivers. The interface name is one that [NEMESIS](https://github.com/xwtk/hmg_nemesis) recognizes and [Wireless Projection](https://github.com/xwtk/wireless.projection) leaves free. The programs in the package are listed in [THIRD-PARTY.md](THIRD-PARTY.md).
+
+The package's own code is under [AGPL-3.0](LICENSE).

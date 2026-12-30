@@ -104,6 +104,6 @@ cp .config "$out/notices/busybox.config"
 
 cd /work
 "$CC" $CFLAGS $LDFLAGS -std=c11 -Wall -Wextra -Werror -static \
-    native/usb-tether.c $(pkg-config --cflags --static --libs libusb-1.0) \
+    native/*.c $(pkg-config --cflags --static --libs libusb-1.0) \
     -pthread -o "$out/bin/usb-tether"
 arm-linux-gnueabihf-strip "$out/bin/"*

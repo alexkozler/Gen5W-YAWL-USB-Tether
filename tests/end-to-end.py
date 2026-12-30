@@ -1,0 +1,653 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""The whole package on a pretend head unit with a pretend USB phone (phone.py). Run it with tools/test.sh.
+
+The head unit is this container: a built-in modem (rmnet0) with a working internet connection, KitKat's own shell and ip
+from the emulator's system image under /android, and the real service, udhcpc, routing and firewall. Only ndc, nemesis,
+init's properties (properties.py) and the car's handling of iPhones are stand-ins, and iptables is Debian's: KitKat's needs
+a 32-bit kernel. Every test ends with a comparison: nothing of the package may be left.
+"""
+import contextlib
+import fcntl
+import glob
+import hashlib
+import os
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+import properties
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APP = "/data/nemesis/apps/nemesis.usb.tether"
+SETTINGS = "/data/nemesis/settings/nemesis.usb.tether"
+MANAGER = 10059
+PUBLISHED = "IPv4 active. Store route published."
+WAITING = "Waiting for a USB tethering connection."
+TAKEN = "The car uses the iPhone for wired CarPlay."
+NO_INTERNET = "The phone is connected but passes on no internet."
+AUTOPROBE = "/sys/bus/usb/drivers_autoprobe"
+SHELL = "setarch i686 -RLXZ3 /system/bin/sh"  # An old memory layout, for KitKat's programs on a new kernel.
+UNINSTALL = f"{SHELL} {APP}/scripts/preuninstall.sh"
+
+NDC = """#!/bin/dash
+# netd's answers, and which interface the apps' DNS goes to.
+echo "$*" >> /run/ndc
+case "$2:$#" in
+    clearifaceforuidrange:5) [ ! -e /run/legacy-ndc ] || { echo '500 0 Wrong number of arguments to resolver'; exit; } ;;
+    clearifaceforuidrange:4) [ -e /run/legacy-ndc ] || { echo '500 0 Wrong number of arguments to resolver'; exit; } ;;
+esac
+case "$*" in
+    'resolver setifaceforuidrange '*) [ ! -e /run/dns ] || { echo '400 0 failed (File exists)'; exit; }; echo "$3" > /run/dns ;;
+    'resolver clearifaceforuidrange '*2147483646*) echo '400 0 failed (Invalid argument)'; exit ;;
+    'resolver clearifaceforuidrange '*) rm -f /run/dns ;;
+esac
+echo '200 0 Resolver command succeeded'
+"""
+
+NEMESIS = """#!/bin/dash
+# Knows the state of the service, and keeps what it is told.
+[ "$1 $2" != 'service status' ] || { read -r pid < /run/pid; echo "$3|restart|$(kill -0 $pid && echo running)|$pid"; exit; }
+echo "$*" >> /run/nemesis
+"""
+
+
+def run(command, check=True):
+    done = subprocess.run(command, shell=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if check and done.returncode:
+        raise AssertionError(f"{command}: {done.stdout}")
+    return done.stdout
+
+
+def write(path, text, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as file:
+        file.write(text)
+    os.chmod(path, mode)
+
+
+def read(path):
+    try:
+        with open(path) as file:
+            return file.read().strip()
+    except FileNotFoundError:
+        return ""
+
+
+def wait_for(what, condition, seconds=15):
+    start = time.monotonic()
+    while not (result := condition()):
+        if time.monotonic() - start > seconds:
+            raise AssertionError(f"no {what} within {seconds} s; status: {read(APP + '/runtime/status')}\n"
+                                 f"{read('/run/log')}")
+        time.sleep(0.01)
+    return result
+
+
+# --- The internet behind the modem and behind the phone
+
+def serve_internet(name):
+    def dns(address):
+        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        server.bind((address, 53))
+        while True:
+            query, peer = server.recvfrom(1500)
+            answer = b"\xc0\x0c\0\1\0\1\0\0\0\x3c\0\4\xc0\0\2\1"  # 192.0.2.1, whatever was asked.
+            server.sendto(query[:2] + b"\x81\x80\0\1\0\1\0\0\0\0" + query[12:] + answer, peer)
+
+    def echo(client):
+        with contextlib.suppress(OSError), client, client.makefile("rwb") as stream:
+            stream.write(name.encode() + b"\n")
+            stream.flush()
+            while size := stream.readline():
+                stream.write(stream.read(int(size)))
+                stream.flush()
+
+    for resolver in "1.1.1.1", "8.8.8.8":
+        threading.Thread(target=dns, args=(resolver,), daemon=True).start()
+    server = socket.create_server(("8.8.8.8", 9000))
+    while True:
+        threading.Thread(target=echo, args=(server.accept()[0],), daemon=True).start()
+
+
+def connect(interface=None, timeout=2.0):
+    client = socket.socket()
+    client.settimeout(timeout)
+    if interface:
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode())
+    client.connect(("8.8.8.8", 9000))
+    stream = client.makefile("rwb")
+    return stream, stream.readline().decode().strip()
+
+
+def way(interface=None):
+    """Over whom a new connection goes."""
+    try:
+        return connect(interface)[1]
+    except OSError:
+        return "nobody"
+
+
+def way_as(user, interface):
+    script = f"import runpy, os; m = runpy.run_path('{HERE}/end-to-end.py'); os.setuid({user}); print(m['way']('{interface}'))"
+    return subprocess.run([sys.executable, "-c", script], text=True, stdout=subprocess.PIPE).stdout.strip()
+
+
+# --- The head unit
+
+def build_head_unit():
+    run(f"mkdir -p {APP}/bin; cp -r /work/package/. {APP}; cp /work/build/test/bin/* {APP}/bin;"
+        "mkdir -p /system /run/system; mount -t tmpfs none /run/system; mkdir /run/system/up /run/system/work;"
+        "mount -t overlay none -o lowerdir=/android,upperdir=/run/system/up,workdir=/run/system/work /system")
+    for tool in "iptables", "ip6tables":
+        run(f"rm -f /system/bin/{tool}; ln -s /usr/sbin/{tool}-legacy /system/bin/{tool}")
+    run("rm -f /system/bin/ndc")
+    write("/system/bin/ndc", NDC, 0o755)
+    properties.start({"sys.boot_completed": "1", "persist.ium.support": "carplay", "sys.usb.serial": "",
+                      "sys.usb.config": "host"})
+    # KitKat's own programs agree with the stand-in.
+    toolbox = "setarch i686 -RLXZ3 /system/bin/toolbox"
+    run(f"{toolbox} setprop sys.usb.serial seen")
+    assert run(f"{toolbox} getprop sys.usb.serial; {toolbox} getprop persist.ium.support") == "seen\ncarplay\n"
+    write("/data/nemesis/bin/nemesis", NEMESIS, 0o755)
+    write("/data/system/packages.list", f"com.nemesis.manager {MANAGER} 0 /data/data/com.nemesis.manager default\n")
+    os.makedirs(os.path.dirname(SETTINGS))
+    run("[ ! -L /sbin ] || { rm /sbin; mkdir /sbin; }")  # The scripts look there first.
+
+    for name in "modem", "phone":
+        run(f"ip netns add {name}; ip -n {name} link set lo up; ip -n {name} addr add 1.1.1.1/32 dev lo;"
+            f"ip -n {name} addr add 8.8.8.8/32 dev lo")
+        subprocess.Popen(["ip", "netns", "exec", name, sys.executable, __file__, "internet", name])
+    run("ip link set lo up; ip link add rmnet0 type veth peer name m0 netns modem; ip link set rmnet0 up;"
+        "ip addr add 100.64.0.2/24 dev rmnet0; ip -n modem addr add 100.64.0.1/24 dev m0; ip -n modem link set m0 up;"
+        "ip route add default via 100.64.0.1 dev rmnet0;"
+        "iptables-legacy -P INPUT ACCEPT; iptables-legacy -t mangle -L; ip6tables-legacy -t mangle -L")
+    run("mkdir -p /run/dev /dev/bus/usb; mount -t devtmpfs none /run/dev; mount --bind /run/dev/bus/usb /dev/bus/usb")
+    wait_for("internet over the modem", lambda: way() == "modem")
+
+
+def traces():
+    """Everything the package could change."""
+    routes = run("ip -4 rule; ip -4 route show table all | grep -v cache; ip -4 addr")
+    firewall = run("iptables-legacy-save; ip6tables-legacy-save")
+    firewall = "\n".join(line for line in firewall.splitlines() if line and line[0] in "-*")
+    return f"{routes}{firewall}\nDNS: {read('/run/dns')}\nactive: {read(APP + '/runtime/active')}" \
+           f"\nwired CarPlay: {properties.get('persist.ium.support')}"
+
+
+class Service:
+    def __init__(self, booted=True, **settings):
+        self.booted = booted
+        self.settings = settings
+
+    def __enter__(self):
+        self.log = open("/run/log", "w")
+        write(SETTINGS, "enabled=1\nstore-route=1\n" + "".join(f"{n}={v}\n" for n, v in self.settings.items()))
+        self.start()
+        return self
+
+    def __exit__(self, *_):
+        self.kill(signal.SIGTERM)
+
+    def start(self):
+        self.process = subprocess.Popen([*SHELL.split(), f"{APP}/svc/tether.sh"], stdout=self.log, stderr=self.log,
+                                        start_new_session=True)
+        write("/run/pid", f"{self.process.pid}\n")
+        if self.booted:
+            wait_for("start", lambda: "Ready" in read("/run/log"))
+
+    def kill(self, number):
+        with contextlib.suppress(ProcessLookupError):
+            self.process.send_signal(number)
+        self.process.wait()
+
+    def status(self, text, seconds=15):
+        wait_for(f'status "{text}"', lambda: read(f"{APP}/runtime/status").startswith(text), seconds)
+
+    def set(self, **settings):
+        write(SETTINGS, "".join(f"{name.replace('_', '-')}={value}\n" for name, value in settings.items()))
+        self.hook("settings-changed.sh enabled")
+
+    @staticmethod
+    def hook(command):
+        return run(f"cd {APP} && PATH=/data/nemesis/bin:$PATH {SHELL} {APP}/scripts/{command}")
+
+
+@contextlib.contextmanager
+def phone(protocol="ncm"):
+    process = subprocess.Popen(["ip", "netns", "exec", "phone", sys.executable, f"{HERE}/phone.py", protocol])
+    try:
+        yield process
+        assert process.poll() is None, "the phone found something wrong"
+    finally:
+        process.kill()
+        process.wait()
+        wait_for("free USB port", lambda: not glob.glob("/sys/devices/platform/vhci_hcd.0/usb*/*-1"))
+
+
+@contextlib.contextmanager
+def connected(protocol="ncm"):
+    with Service() as service, phone(protocol):
+        service.status(PUBLISHED)
+        yield service
+
+
+class Car(threading.Thread):
+    """The car's IpodUsbdeviceManager: makes an iPhone the USB host for wired CarPlay, if persist.ium.support says so."""
+
+    def __init__(self, delay=0.05):
+        super().__init__(daemon=True)
+        self.delay, self.asked, self.running = delay, [], True
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *_):
+        self.running = False
+        self.join()
+
+    @staticmethod
+    def port(state):  # What the kernel says about the head unit's port as a device.
+        path = "/devices/virtual/android_usb/android0"
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 15) as kernel:
+            kernel.sendto(f"change@{path}\0ACTION=change\0DEVPATH={path}\0SUBSYSTEM=android_usb\0USB_STATE={state}\0"
+                          .encode(), (0, 1))
+
+    def run(self):
+        known = None
+        while self.running:
+            device = "".join(glob.glob("/sys/devices/platform/vhci_hcd.0/usb*/*-1"))
+            number = device and read(f"{device}/idVendor") == "05ac" and (read(f"{device}/busnum"), read(f"{device}/devnum"))
+            if number and not all(number):
+                continue  # It is just being unplugged.
+            if number and number != known:
+                time.sleep(self.delay)
+                self.ask(*map(int, number))
+            known = number
+            time.sleep(0.002)
+
+    def ask(self, bus, device):
+        answer = properties.get("persist.ium.support")
+        self.asked.append(answer)
+        try:
+            usb = os.open(f"/dev/bus/usb/{bus:03}/{device:03}", os.O_RDWR)
+        except FileNotFoundError:
+            return
+        properties.put("sys.usb.serial", "00008020000000000000002E")
+        if "carplay" in answer:
+            with contextlib.suppress(OSError):
+                fcntl.ioctl(usb, 0xC0185500, struct.pack("BBHHHIxxxxQ", 0x40, 0x51, 1, 0, 0, 1000, 0))  # USBDEVFS_CONTROL
+            self.port("CONFIGURED")
+        os.close(usb)
+
+
+def processes():
+    """The last pid in this container: each started process and thread takes one."""
+    with open("/proc/loadavg") as file:
+        return int(file.read().split()[-1])
+
+
+# --- Tests
+
+def test_protocols():
+    for protocol in "ncm", "ecm", "rndis", "apple", "apple-ncm":
+        before = traces()
+        with Service() as service:
+            service.status(WAITING)
+            assert way() == "modem"
+            start = time.monotonic()
+            with phone(protocol):
+                service.status(PUBLISHED)
+                ready = time.monotonic() - start
+                stream, name = connect(timeout=10)
+                assert name == "phone"
+                start = time.monotonic()
+                for size in *range(400, 560), 1446, 1447, 1448, 3000000:  # Around the ends of USB packets.
+                    data = os.urandom(size)
+                    threading.Thread(target=lambda: (stream.write(b"%d\n" % size + data), stream.flush())).start()
+                    assert hashlib.sha1(stream.read(size)).digest() == hashlib.sha1(data).digest(), "damaged data"
+                speed = 2 * 3 * 8 / (time.monotonic() - start)
+            service.status(WAITING)
+            wait_for("cleanup", lambda: traces() == before)
+            assert way() == "modem"
+        print(f"    {protocol}: ready after {ready:.1f} s, {speed:.0f} Mbit/s through the pretend phone")
+
+
+def test_quiet():
+    """Without an event nothing runs."""
+    with Service() as service:
+        service.status(WAITING)
+        time.sleep(1)
+        before = processes()
+        time.sleep(5)
+        assert processes() == before, "it works while no phone is there"
+        with phone():
+            service.status(PUBLISHED)
+            stream, _ = connect(timeout=10)
+            time.sleep(1)
+            before = processes()
+            for _ in range(25):  # An app that is in use.
+                stream.write(b"5\nhello")
+                stream.flush()
+                assert stream.read(5) == b"hello"
+                time.sleep(0.5)
+            assert processes() == before, "it works while nothing changes"
+
+
+def test_takeover():
+    """What goes over the phone, and what does not."""
+    with connected():
+        assert way() == "phone"
+        assert read("/run/dns") == "usbtether0"
+        assert way("rmnet0") == "modem", "an app that asks for the modem gets it"
+        assert way_as(MANAGER, "rmnet0") == "nobody", "Manager must not use the modem"
+        assert way_as(MANAGER + 1, "rmnet0") == "modem"
+        assert way_as(MANAGER, "") == "phone"
+        assert " usbtether0\t00000000" in " " + read("/proc/net/route").splitlines()[1], "Manager does not see the phone"
+        assert "dev rmnet0" in run("ip route get 100.64.0.1")
+
+
+def test_wifi():
+    """The car's own hotspot comes and goes. Nothing is set up again, no connection breaks."""
+    with connected() as service:
+        stream, _ = connect(timeout=10)
+        run(": > /run/ndc")
+        run("ip netns add client; ip link add wlan0 type veth peer name c0 netns client; ip link set wlan0 up;"
+            "ip addr add 192.168.43.1/24 dev wlan0; ip -n client addr add 192.168.43.9/24 dev c0; ip -n client link set c0 up;"
+            "ip -n client route add default via 192.168.43.1; ip -n modem route add 192.168.43.0/24 via 100.64.0.2;"
+            "echo 1 > /proc/sys/net/ipv4/ip_forward")
+        wait_for("copy of the Wi-Fi's route", lambda: "192.168.43.0/24" in run("ip route show table 202"))
+        client = run(f"ip netns exec client {sys.executable} -c \"import runpy; "
+                     f"print(runpy.run_path('{__file__}')['way']())\"")
+        assert client.strip() == "modem", f"the hotspot's clients go over {client}"
+        # Public networks in the car: a usual one, one with two addresses, and a single address.
+        run("ip addr add 203.0.113.5/24 dev wlan0; ip addr add 203.0.113.6/24 dev wlan0; ip addr add 198.51.100.7/32 dev wlan0")
+        exceptions = lambda: re.findall(r"throw (203\.0\.113\S*|198\.51\.100\S*)", run("ip route show table 201"))
+        wait_for("exceptions for them", lambda: exceptions() == ["198.51.100.7", "203.0.113.0/24"])
+        run("ip addr add 192.168.44.1/24 dev wlan0")  # Another change after it.
+        wait_for("copy of its route", lambda: "192.168.44.0/24" in run("ip route show table 202"))
+        time.sleep(0.5)
+        assert len(exceptions()) == 2, "an exception is gone"
+        run("ip netns del client; ip link del wlan0 2>/dev/null; true")
+        wait_for("removal", lambda: not re.search(r"203\.0\.113|198\.51\.100|192\.168\.4", run("ip route show table all")))
+        time.sleep(0.5)
+        assert not read("/run/ndc"), "the DNS was set again"
+        stream.write(b"5\nhello")
+        stream.flush()
+        assert stream.read(5) == b"hello"
+        assert way() == "phone"
+        service.status(PUBLISHED)
+
+
+def test_modem_changes():
+    """The modem gets another address and loses its route. The copy of the original routes follows."""
+    with connected():
+        run("ip addr add 100.64.0.3/24 dev rmnet0")
+        wait_for("rule for the new address", lambda: "from 100.64.0.3" in run("ip rule"))
+        run("ip addr del 100.64.0.3/24 dev rmnet0; ip route del default via 100.64.0.1")
+        wait_for("removal", lambda: "from 100.64.0.3" not in run("ip rule") and
+                 "100.64.0.1" not in run("ip route show table 202"))
+        assert way() == "phone"
+        run("ip route prepend default via 100.64.0.1 dev rmnet0")  # In front, as Android does it.
+        wait_for("new route", lambda: "100.64.0.1" in run("ip route show table 202"))
+        wait_for("the phone in front again", lambda: "usbtether0" in run("ip route show table main").split("\n")[0])
+        assert way() == "phone" and way("rmnet0") == "modem"
+
+
+@contextlib.contextmanager
+def no_phone_internet():
+    run("ip -n phone addr del 1.1.1.1/32 dev lo; ip -n phone addr del 8.8.8.8/32 dev lo")
+    try:
+        yield
+    finally:
+        run("ip -n phone addr add 1.1.1.1/32 dev lo; ip -n phone addr add 8.8.8.8/32 dev lo")
+
+
+def test_no_internet():
+    """A phone that passes on no internet. The car's own connection stays."""
+    with Service() as service, phone():
+        with no_phone_internet():
+            end = time.monotonic() + 6
+            while time.monotonic() < end:
+                assert way() == "modem", "the car has lost its own connection"
+                assert not read("/run/dns")
+            service.status(NO_INTERNET)
+            assert NO_INTERNET in read("/run/nemesis"), "Manager was not told"
+        service.status(PUBLISHED, 10)
+        assert way() == "phone"
+
+
+def test_lost_internet():
+    """The phone's internet ends on the way, and comes back."""
+    with connected() as service:
+        with no_phone_internet():
+            start = time.monotonic()
+            wait_for("way back to the modem", lambda: way() == "modem", 25)
+            print(f"    back on the modem after {time.monotonic() - start:.0f} s")
+            service.status(NO_INTERNET)
+        service.status(PUBLISHED, 10)
+        assert way() == "phone"
+
+
+def test_settings():
+    before = traces()
+    with connected() as service:
+        service.set(enabled=1, store_route=0)
+        service.status("IPv4 active. Store route is off.")
+        assert way() == "phone" and "usbtether0" not in run("ip route show table main")
+        assert "NTETH_MGR" not in traces()
+        service.set(enabled=0, store_route=1)
+        service.status("USB tethering is off.")
+        wait_for("cleanup", lambda: traces() == before)
+        service.set(enabled=1, store_route=1)
+        service.status(PUBLISHED)
+        assert service.hook("status.sh") == f"status={PUBLISHED}\n"
+        service.kill(signal.SIGTERM)
+        assert service.hook("status.sh") == "status=USB tethering service is stopped.\n"
+        service.set(enabled=0, store_route=1)
+        service.start()
+        service.status("USB tethering is off.")
+
+
+def test_stop():
+    """However it ends, nothing stays, and it can start again at once."""
+    before = traces()
+    with connected() as service:
+        for number in signal.SIGTERM, signal.SIGKILL, signal.SIGKILL:
+            service.kill(number)
+            service.start()
+            service.status(PUBLISHED)
+        service.kill(signal.SIGKILL)
+        run(UNINSTALL)  # Comes back when all is done.
+        assert traces() == before
+        # At any moment while it sets things up.
+        for delay in range(0, 600, 25):
+            service.start()
+            wait_for("first change", lambda: read(f"{APP}/runtime/active"))
+            time.sleep(delay / 1000)
+            service.kill(signal.SIGKILL)
+            run(UNINSTALL)
+            assert traces() == before, f"left after {delay} ms:\n{traces()}"
+
+
+def test_unplugged_while_starting():
+    before = traces()
+    with Service() as service:
+        for delay in range(0, 1000, 125):
+            with phone():
+                time.sleep(delay / 1000)
+            wait_for("cleanup", lambda: traces() == before)
+        with phone():
+            service.status(PUBLISHED)
+
+
+def test_old_ndc():
+    """KitKat's other form of clearifaceforuidrange."""
+    write("/run/legacy-ndc", "")
+    try:
+        with connected():
+            assert read(f"{APP}/runtime/dns") == "legacy"
+        wait_for("cleanup", lambda: not read("/run/dns"))
+    finally:
+        os.remove("/run/legacy-ndc")
+
+
+def test_others_rules():
+    """Another package uses the same routing table, or YAWL AA Tunnel is on. It is left alone."""
+    clean = traces()
+    for rule in "from 192.0.2.1 lookup 201", "from 192.0.2.1 lookup 197":
+        run(f"ip rule add pref 17000 {rule}")
+        rules = run("ip rule")
+        with Service() as service, phone():
+            wait_for("refusal", lambda: re.search("AA Tunnel is active|Another package", read("/run/log")))
+            time.sleep(0.5)
+            assert way() == "modem", "the car has lost its own connection"
+            assert run("ip rule") == rules and not read(f"{APP}/runtime/active"), "something was changed"
+            run("ip rule del pref 17000")
+            service.status(PUBLISHED, 5)
+        wait_for("cleanup", lambda: traces() == clean)
+
+
+def test_tunnel_started_meanwhile():
+    """YAWL AA Tunnel takes over while the phone still has no internet. Its DNS stays when the phone's internet comes."""
+    for rule in "ip rule {} pref 17000 from 192.0.2.1 lookup 197", "true":  # Seen by its rule, or only by its DNS.
+        with Service() as service, phone():
+            with no_phone_internet():
+                service.status(NO_INTERNET)
+                run(rule.format("add"))
+                write("/run/dns", "tunnel\n")
+            wait_for("refusal", lambda: re.search("AA Tunnel is active|DNS: 400", read("/run/log")))
+            time.sleep(0.5)
+        run(UNINSTALL)
+        assert read("/run/dns") == "tunnel", "the tunnel's DNS is gone"
+        run(rule.format("del"))
+        os.remove("/run/dns")
+
+
+def test_table_in_use():
+    """Another package has routes in the table for the Store route. Apps go online without it."""
+    run("ip route add blackhole 192.0.2.0/24 table 202")
+    with Service() as service, phone():
+        service.status("IPv4 active. Store route unavailable.")
+        assert way() == "phone"
+    run(UNINSTALL)
+    assert "192.0.2.0/24" in run("ip route show table 202"), "somebody else's route is gone"
+    run("ip route flush table 202")
+
+
+def allows_carplay():
+    return properties.get("persist.ium.support") == "carplay"
+
+
+def test_iphone():
+    """The car would take each iPhone for wired CarPlay. Each time it is plugged in, it shares its internet instead."""
+    with Service() as service, Car() as car:
+        for turn in range(1, 6):
+            with phone("apple-ncm"):
+                service.status(PUBLISHED)
+                wait_for("CarPlay in the car's menus", allows_carplay, 1)
+                assert way() == "phone" and car.asked == ["none"] * turn, f"the car was told {car.asked}"
+            service.status(WAITING)
+
+
+def test_iphone_for_carplay():
+    """With the setting off the car does as always. Changed while an iPhone is in use, it counts from the next time."""
+    with Service(iphone=0) as service, Car() as car:
+        with phone("apple-ncm"):
+            service.status(TAKEN)
+            assert car.asked == ["carplay"] and way() == "modem"
+            service.set(enabled=1, iphone=1)
+            service.status(TAKEN + " Unplug it")
+        car.port("DISCONNECTED")
+        service.status(WAITING)
+        with phone("apple-ncm"):
+            service.status(PUBLISHED)
+            service.set(enabled=1, iphone=0)
+            time.sleep(0.5)
+            service.status(PUBLISHED)
+            assert way() == "phone"
+        with phone("apple-ncm"):
+            service.status(TAKEN)
+        car.port("DISCONNECTED")
+
+
+def test_iphone_at_power_on():
+    """It is plugged in already. The car asks late, and writes the property itself before that."""
+    properties.put("sys.boot_completed", "")
+    with phone("apple-ncm"), Service(booted=False) as service:
+        wait_for("answer for the car", lambda: properties.get("persist.ium.support") == "none")
+        time.sleep(0.5)
+        properties.put("persist.ium.support", "carplay")
+        time.sleep(0.05)
+        assert not read("/run/log") and not read(f"{APP}/runtime/active"), "it did not wait for Android"
+        with Car() as car:
+            wait_for("question of the car", lambda: car.asked)
+            wait_for("CarPlay in the car's menus", allows_carplay, 1)
+            properties.put("sys.boot_completed", "1")
+            service.status(PUBLISHED)
+            assert car.asked == ["none"]
+
+
+def test_iphone_property():
+    """However it ends, the car's property is as before."""
+    with Service() as service:
+        with phone("apple"):  # Unplugged before the car has asked.
+            service.status(PUBLISHED)
+            assert properties.get("persist.ium.support") == "none"
+        wait_for("CarPlay after unplugging", allows_carplay, 2)
+        with phone("apple"):
+            service.status(PUBLISHED)
+            service.kill(signal.SIGKILL)
+            run(UNINSTALL)
+            assert allows_carplay()
+        for again in service.start, lambda: (service.kill(signal.SIGKILL), run(UNINSTALL)), service.start:
+            properties.put("persist.ium.support", "none")  # Left by a power cut.
+            again()
+            wait_for("CarPlay after a power cut", allows_carplay, 2)
+        properties.put("persist.ium.support", "iap1")  # CarPlay is off in the car's own settings.
+        with Car() as car, phone("apple"):
+            service.status(PUBLISHED)
+            assert car.asked == ["none"] and properties.get("persist.ium.support") == "iap1"
+    properties.put("persist.ium.support", "carplay")
+
+
+def main():
+    if sys.argv[1:2] == ["internet"]:
+        serve_internet(sys.argv[2])
+    os.environ["PYTHONPATH"] = HERE  # For what runs as another user or elsewhere.
+    names = sys.argv[1:]
+    build_head_unit()
+    untouched = traces()
+    failed = 0
+    try:
+        write(AUTOPROBE, "0")  # Keeps the kernel's own tethering drivers off the pretend phone.
+        for name, test in list(globals().items()):
+            if not name.startswith("test_") or names and name[5:] not in names:
+                continue
+            start = time.monotonic()
+            print(name[5:].replace("_", " "), flush=True)
+            try:
+                test()
+                wait_for("cleanup", lambda: traces() == untouched)
+                print(f"    passed, {time.monotonic() - start:.0f} s", flush=True)
+            except AssertionError as error:
+                failed += 1
+                line = traceback.extract_tb(error.__traceback__)[1].lineno
+                print(f"    FAILED in line {line}: {error}\n--- log\n{read('/run/log')}\n--- cleanup", flush=True)
+                print(run(f"{UNINSTALL}; echo ended with $?") + traces(), flush=True)
+    finally:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        write(AUTOPROBE, "1")  # The kernel is the computer's own.
+        run("for n in phone modem; do ip netns pids $n; done | xargs -r kill", check=False)
+    sys.exit(f"{failed} failed" if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

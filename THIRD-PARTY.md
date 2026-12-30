@@ -7,4 +7,4 @@ The exact Git revisions and BusyBox release used to build the package are in [to
 - [BusyBox](https://busybox.net/) supplies the standalone `udhcpc` client.
 - Debian Bookworm supplies the ARM GNU C library and OpenSSL used by the static binaries. See the build image and the package's Debian copyright notices for their sources.
 
-The Android and Apple USB transports use the public Linux RNDIS, CDC NCM, and `ipheth` implementations as protocol references. The KitKat routing approach and Store route publication build on [YAWL AA Tunnel 0.3.3](https://github.com/alexkozler/Gen5W-YAWL-AA-Tunnel/blob/20f3d82/package/scripts/network.sh), which is also licensed under AGPL-3.0.
+The Android and Apple USB transports use the public Linux RNDIS, CDC NCM, and `ipheth` implementations as protocol references. The routes and the Store route build on [YAWL AA Tunnel 0.3.3](https://github.com/alexkozler/Gen5W-YAWL-AA-Tunnel/blob/20f3d82/package/scripts/network.sh), which is also licensed under AGPL-3.0.

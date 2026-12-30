@@ -33,7 +33,7 @@ def main():
     args = parser.parse_args()
     if not args.package_only:
         BUILD.mkdir(exist_ok=True)
-        run("docker", "build", "-t", IMAGE, "-f", str(ROOT / "tools/Dockerfile"),
+        run("docker", "build", "--target", "build", "-t", IMAGE,
             str(ROOT / "tools"))
         run("docker", "run", "--rm", "-v", f"{ROOT}:/work", IMAGE,
             "sh", "/work/tools/build-native.sh")
