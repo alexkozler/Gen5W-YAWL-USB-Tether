@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Android's properties, as KitKat's own C library reads and sets them. A program that asks for one starts too late for
-// what the service needs them for. All programs read them in one shared piece of memory, and only init writes there.
+// Android's properties, as KitKat's own C library reads them: all programs do in one shared piece of memory.
 #define _GNU_SOURCE
 #include "usb-tether.h"
 
@@ -10,10 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/un.h>
 #include <unistd.h>
 
 enum { AREA_MAGIC = 0x504f5250 };
@@ -84,23 +81,6 @@ const char *property_get(const char *name, char *value) {
     } while (serial != __atomic_load_n(&p->serial, __ATOMIC_RELAXED));
     value[PROPERTY_SIZE - 1] = 0;
     return value;
-}
-
-// Runs in signal handlers too.
-void property_set(const char *name, const char *value) {
-    struct {
-        uint32_t command;
-        char name[32], value[PROPERTY_SIZE];
-    } message = {.command = 1};
-    struct sockaddr_un init = {.sun_family = AF_UNIX, .sun_path = "/dev/socket/property_service"};
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    strncpy(message.name, name, sizeof(message.name) - 1);
-    strncpy(message.value, value, sizeof(message.value) - 1);
-    // init closes the connection once the property is set.
-    if (fd < 0 || connect(fd, (struct sockaddr *)&init, sizeof(init)) < 0 ||
-        send(fd, &message, sizeof(message), MSG_NOSIGNAL) != sizeof(message) || recv(fd, &message, 1, 0) < 0)
-        say("Set %s: %s", name, strerror(errno));
-    if (fd >= 0) close(fd);
 }
 
 uint32_t property_serial(void) {

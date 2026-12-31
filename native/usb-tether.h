@@ -13,7 +13,6 @@ int64_t now_ms(void);
 // property.c: Android's properties.
 enum { PROPERTY_SIZE = 92 };
 const char *property_get(const char *name, char *value);  // Returns value, which is empty if there is none.
-void property_set(const char *name, const char *value);
 uint32_t property_serial(void);
 void property_wait(uint32_t serial);  // Until any property has changed since property_serial().
 

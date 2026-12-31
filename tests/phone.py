@@ -185,7 +185,7 @@ class Phone:
         # The kernel's own tethering drivers are kept off with drivers_autoprobe=0. Then this has to be asked for too.
         while not (device := glob.glob(f"{VHCI}/usb*/*-1/idVendor")):
             time.sleep(0.01)
-        with open("/sys/bus/usb/drivers/usb/bind", "w") as bind:
+        with contextlib.suppress(OSError), open("/sys/bus/usb/drivers/usb/bind", "w") as bind:  # Unplugged meanwhile.
             bind.write(device[0].split("/")[-2])
 
     def descriptor(self, kind, index):

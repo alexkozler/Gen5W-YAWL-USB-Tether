@@ -3,8 +3,8 @@ version=1.2
 id=nemesis.usb.tether
 name=YAWL USB Tether
 type=service
-package-version=0.2.1
-changelog="iPhone: the car no longer takes it for wired CarPlay"
+package-version=0.2.3
+changelog="iPhone: wired CarPlay is switched off, so the cable stays free"
 short-desc="Phone internet over USB on the usbtether0 interface"
 detailed-desc="Shares the internet of an Android phone or iPhone over a USB data cable, with the phone's own USB tethering or Personal Hotspot. The phone's plan has to include hotspot use. IPv4 only. Experimental."
 os=any
@@ -43,7 +43,7 @@ show-if=enabled=1
 key=iphone
 type=checkbox
 title=iPhone: internet instead of wired CarPlay
-summary=Counts from the next time it is plugged in. Wireless CarPlay stays.
+summary=Switches off wired CarPlay and USB music. Wireless CarPlay stays.
 default=1
 show-if=enabled=1
 

@@ -4,8 +4,8 @@
 
 The head unit is this container: a built-in modem (rmnet0) with a working internet connection, KitKat's own shell and ip
 from the emulator's system image under /android, and the real service, udhcpc, routing and firewall. Only ndc, nemesis,
-init's properties (properties.py) and the car's handling of iPhones are stand-ins, and iptables is Debian's: KitKat's needs
-a 32-bit kernel. Every test ends with a comparison: nothing of the package may be left.
+pm, am, dumpsys, init's properties (properties.py) and the car's handling of iPhones are stand-ins, and iptables is
+Debian's: KitKat's needs a 32-bit kernel. Every test ends with a comparison: nothing of the package may be left.
 """
 import contextlib
 import fcntl
@@ -49,6 +49,33 @@ case "$*" in
     'resolver clearifaceforuidrange '*) rm -f /run/dns ;;
 esac
 echo '200 0 Resolver command succeeded'
+"""
+
+CAR_SERVICE, CAR_DISABLED = "/run/car-service", "/run/car-disabled"  # It runs. Android keeps it from running.
+
+ANDROID = """#!/bin/dash
+# Android's pm, am and dumpsys, as far as they are asked about the car's IpodUsbdeviceManager.
+app=com.tcc.IpodUsbdeviceManager
+component=$app/$app.service.IpodUsbdeviceManager
+echo "${0##*/} $*" >> /run/android
+[ "${0##*/}" = dumpsys ] || sleep 0.1
+case "${0##*/} $*" in
+    "dumpsys package $app")
+        echo "Packages:\n  Package [$app] (4200c0a8):\n    User 0:  installed=true blocked=false stopped=false enabled=0"
+        [ ! -e /run/car-disabled ] || echo "    disabledComponents:\n      $app.service.IpodUsbdeviceManager"
+        [ ! -e /run/car-enabled ] || echo "    enabledComponents:\n      $app.service.IpodUsbdeviceManager" ;;
+    "dumpsys activity services $app")
+        echo 'ACTIVITY MANAGER SERVICES (dumpsys activity services)'
+        if [ -e /run/car-service ]; then echo "  * ServiceRecord{420 u0 $app/.service.IpodUsbdeviceManager}"
+        else echo '  (nothing)'; fi ;;
+    "pm disable $component")
+        [ ! -e /run/no-car-service ] || { echo "Error: Component class does not exist in $app"; exit 1; }
+        rm -f /run/car-enabled; touch /run/car-disabled; echo "Component {$app/...} new state: disabled" ;;
+    "pm enable $component") rm -f /run/car-disabled; touch /run/car-enabled; echo "Component {$app/...} new state: enabled" ;;
+    "am stopservice -n $component") rm -f /run/car-service ;;
+    "am startservice -n $component") [ -e /run/car-disabled ] || touch /run/car-service ;;
+    *) echo "what?" >&2; exit 1 ;;
+esac
 """
 
 NEMESIS = """#!/bin/dash
@@ -149,12 +176,16 @@ def build_head_unit():
         run(f"rm -f /system/bin/{tool}; ln -s /usr/sbin/{tool}-legacy /system/bin/{tool}")
     run("rm -f /system/bin/ndc")
     write("/system/bin/ndc", NDC, 0o755)
-    properties.start({"sys.boot_completed": "1", "persist.ium.support": "carplay", "sys.usb.serial": "",
-                      "sys.usb.config": "host"})
+    for tool in "pm", "am", "dumpsys":
+        run(f"rm -f /system/bin/{tool}")
+        write(f"/system/bin/{tool}", ANDROID, 0o755)
+    write(CAR_SERVICE, "")
+    properties.start({"sys.boot_completed": "1", "persist.ium.support": "carplay"})
     # KitKat's own programs agree with the stand-in.
     toolbox = "setarch i686 -RLXZ3 /system/bin/toolbox"
-    run(f"{toolbox} setprop sys.usb.serial seen")
-    assert run(f"{toolbox} getprop sys.usb.serial; {toolbox} getprop persist.ium.support") == "seen\ncarplay\n"
+    run(f"{toolbox} setprop sys.boot_completed seen")
+    assert run(f"{toolbox} getprop sys.boot_completed; {toolbox} getprop persist.ium.support") == "seen\ncarplay\n"
+    properties.put("sys.boot_completed", "1")
     write("/data/nemesis/bin/nemesis", NEMESIS, 0o755)
     write("/data/system/packages.list", f"com.nemesis.manager {MANAGER} 0 /data/data/com.nemesis.manager default\n")
     os.makedirs(os.path.dirname(SETTINGS))
@@ -226,6 +257,9 @@ def phone(protocol="ncm"):
         yield process
         assert process.poll() is None, "the phone found something wrong"
     finally:
+        # First the cable: the kernel would wait for an answer of the phone that is being ended.
+        with contextlib.suppress(OSError), open("/sys/devices/platform/vhci_hcd.0/detach", "w") as port:
+            port.write("0")  # Fails if the iPhone is the host: it has left the port already.
         process.kill()
         process.wait()
         wait_for("free USB port", lambda: not glob.glob("/sys/devices/platform/vhci_hcd.0/usb*/*-1"))
@@ -239,53 +273,55 @@ def connected(protocol="ncm"):
 
 
 class Car(threading.Thread):
-    """The car's IpodUsbdeviceManager: makes an iPhone the USB host for wired CarPlay, if persist.ium.support says so."""
+    """The car's IpodUsbdeviceManager. While its service runs, it makes each iPhone the USB host for wired CarPlay, a few
+    milliseconds after the kernel's report. One that is plugged in already it finds when it starts."""
 
-    def __init__(self, delay=0.05):
+    def __init__(self):
         super().__init__(daemon=True)
-        self.delay, self.asked, self.running = delay, [], True
+        self.taken, self.running = 0, True
 
     def __enter__(self):
+        self.kernel = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 15)
+        self.kernel.bind((0, 1))
+        self.kernel.settimeout(0.01)
         self.start()
         return self
 
     def __exit__(self, *_):
         self.running = False
         self.join()
+        self.kernel.close()
 
-    @staticmethod
-    def port(state):  # What the kernel says about the head unit's port as a device.
+    def port(self, state):  # What the kernel says about the head unit's port as a device.
         path = "/devices/virtual/android_usb/android0"
-        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 15) as kernel:
-            kernel.sendto(f"change@{path}\0ACTION=change\0DEVPATH={path}\0SUBSYSTEM=android_usb\0USB_STATE={state}\0"
-                          .encode(), (0, 1))
+        self.kernel.sendto(f"change@{path}\0ACTION=change\0DEVPATH={path}\0SUBSYSTEM=android_usb\0USB_STATE={state}\0"
+                           .encode(), (0, 1))
 
     def run(self):
-        known = None
+        known = False
         while self.running:
-            device = "".join(glob.glob("/sys/devices/platform/vhci_hcd.0/usb*/*-1"))
-            number = device and read(f"{device}/idVendor") == "05ac" and (read(f"{device}/busnum"), read(f"{device}/devnum"))
-            if number and not all(number):
-                continue  # It is just being unplugged.
-            if number and number != known:
-                time.sleep(self.delay)
-                self.ask(*map(int, number))
-            known = number
-            time.sleep(0.002)
+            event = {}
+            with contextlib.suppress(TimeoutError):
+                event = dict(part.split("=", 1) for part in self.kernel.recv(8192).decode().split("\0") if "=" in part)
+            serves = os.path.exists(CAR_SERVICE)
+            if serves and not known:
+                for device in glob.glob("/sys/devices/platform/vhci_hcd.0/usb*/*-1"):
+                    if read(f"{device}/idVendor") == "05ac":
+                        self.take(int(read(f"{device}/busnum")), int(read(f"{device}/devnum")))
+            elif serves and (event.get("ACTION"), event.get("DEVTYPE")) == ("add", "usb_device") \
+                    and event["PRODUCT"].startswith("5ac/"):
+                time.sleep(0.005)
+                self.take(int(event["BUSNUM"]), int(event["DEVNUM"]))
+            known = serves
 
-    def ask(self, bus, device):
-        answer = properties.get("persist.ium.support")
-        self.asked.append(answer)
-        try:
+    def take(self, bus, device):
+        with contextlib.suppress(OSError):
             usb = os.open(f"/dev/bus/usb/{bus:03}/{device:03}", os.O_RDWR)
-        except FileNotFoundError:
-            return
-        properties.put("sys.usb.serial", "00008020000000000000002E")
-        if "carplay" in answer:
             with contextlib.suppress(OSError):
                 fcntl.ioctl(usb, 0xC0185500, struct.pack("BBHHHIxxxxQ", 0x40, 0x51, 1, 0, 0, 1000, 0))  # USBDEVFS_CONTROL
+            os.close(usb)
+            self.taken += 1
             self.port("CONFIGURED")
-        os.close(usb)
 
 
 def processes():
@@ -542,80 +578,93 @@ def test_table_in_use():
     run("ip route flush table 202")
 
 
-def allows_carplay():
-    return properties.get("persist.ium.support") == "carplay"
+def wired_carplay():
+    """Whether the car's service runs now, and whether it would after a restart."""
+    return os.path.exists(CAR_SERVICE), not os.path.exists(CAR_DISABLED)
+
+
+def java():
+    """How often pm and am have been started. Each start costs the car a second of a processor."""
+    return len(re.findall("^(pm|am) ", read("/run/android"), re.M))
 
 
 def test_iphone():
-    """The car would take each iPhone for wired CarPlay. Each time it is plugged in, it shares its internet instead."""
+    """The car would take each iPhone for wired CarPlay. Its service is switched off, so each one shares its internet."""
     with Service() as service, Car() as car:
-        for turn in range(1, 6):
+        wait_for("wired CarPlay to be off", lambda: wired_carplay() == (False, False))
+        for _ in range(5):
             with phone("apple-ncm"):
                 service.status(PUBLISHED)
-                wait_for("CarPlay in the car's menus", allows_carplay, 1)
-                assert way() == "phone" and car.asked == ["none"] * turn, f"the car was told {car.asked}"
+                assert way() == "phone"
             service.status(WAITING)
+        assert not car.taken
 
 
 def test_iphone_for_carplay():
-    """With the setting off the car does as always. Changed while an iPhone is in use, it counts from the next time."""
+    """The setting gives iPhones to the car or takes them. One that the car has already stays there until unplugged."""
     with Service(iphone=0) as service, Car() as car:
         with phone("apple-ncm"):
             service.status(TAKEN)
-            assert car.asked == ["carplay"] and way() == "modem"
+            assert car.taken == 1 and way() == "modem" and not java()
             service.set(enabled=1, iphone=1)
             service.status(TAKEN + " Unplug it")
+            wait_for("wired CarPlay to be off", lambda: wired_carplay() == (False, False))
         car.port("DISCONNECTED")
         service.status(WAITING)
         with phone("apple-ncm"):
             service.status(PUBLISHED)
             service.set(enabled=1, iphone=0)
-            time.sleep(0.5)
-            service.status(PUBLISHED)
-            assert way() == "phone"
-        with phone("apple-ncm"):
             service.status(TAKEN)
+            assert car.taken == 2 and wired_carplay() == (True, True)
         car.port("DISCONNECTED")
+        service.set(enabled=1, iphone=1)
+        wait_for("wired CarPlay to be off", lambda: wired_carplay() == (False, False))
+        service.set(enabled=0, iphone=1)
+        wait_for("wired CarPlay to be on", lambda: wired_carplay() == (True, True))
 
 
-def test_iphone_at_power_on():
-    """It is plugged in already. The car asks late, and writes the property itself before that."""
+def test_iphone_after_a_restart():
+    """Android remembers the switch. The iPhone is plugged in already, and Android is not up yet."""
+    with Service():
+        wait_for("wired CarPlay to be off", lambda: wired_carplay() == (False, False))
+    assert wired_carplay() == (False, False), "the car would take the iPhone at the next start"
+    write("/run/android", "")
     properties.put("sys.boot_completed", "")
-    with phone("apple-ncm"), Service(booted=False) as service:
-        wait_for("answer for the car", lambda: properties.get("persist.ium.support") == "none")
+    with Car() as car, phone("apple-ncm"), Service(booted=False) as service:
         time.sleep(0.5)
-        properties.put("persist.ium.support", "carplay")
-        time.sleep(0.05)
-        assert not read("/run/log") and not read(f"{APP}/runtime/active"), "it did not wait for Android"
-        with Car() as car:
-            wait_for("question of the car", lambda: car.asked)
-            wait_for("CarPlay in the car's menus", allows_carplay, 1)
-            properties.put("sys.boot_completed", "1")
-            service.status(PUBLISHED)
-            assert car.asked == ["none"]
+        assert not read("/run/log") and not read("/run/android") and not read(f"{APP}/runtime/active"), \
+            "it did not wait for Android"
+        properties.put("sys.boot_completed", "1")
+        service.status(PUBLISHED)
+        assert not car.taken and not java()
 
 
-def test_iphone_property():
-    """However it ends, the car's property is as before."""
-    with Service() as service:
-        with phone("apple"):  # Unplugged before the car has asked.
+def test_wired_carplay():
+    """However it goes, uninstalling leaves the car as it was."""
+    with Service() as service:  # Uninstalled in the middle of switching off.
+        wait_for("pm", java)
+        service.kill(signal.SIGKILL)
+        run(UNINSTALL)
+        assert properties.get("persist.ium.support") == "carplay" and wired_carplay()[1]
+    run(f"touch {CAR_SERVICE}; rm -f {CAR_DISABLED}")
+    with Service() as service:  # The last word counts.
+        for iphone in 0, 1, 0, 1, 0:
+            service.set(enabled=1, iphone=iphone)
+            time.sleep(0.03)
+        time.sleep(1.5)
+        assert wired_carplay() == (True, True)
+    properties.put("persist.ium.support", "none")  # Left by 0.2.1 and a power cut.
+    with Service():
+        wait_for("CarPlay in the car's menus", lambda: properties.get("persist.ium.support") == "carplay")
+    run(UNINSTALL)
+    write("/run/no-car-service", "")  # Another car.
+    try:
+        with Service() as service, phone("apple-ncm"):
             service.status(PUBLISHED)
-            assert properties.get("persist.ium.support") == "none"
-        wait_for("CarPlay after unplugging", allows_carplay, 2)
-        with phone("apple"):
-            service.status(PUBLISHED)
-            service.kill(signal.SIGKILL)
-            run(UNINSTALL)
-            assert allows_carplay()
-        for again in service.start, lambda: (service.kill(signal.SIGKILL), run(UNINSTALL)), service.start:
-            properties.put("persist.ium.support", "none")  # Left by a power cut.
-            again()
-            wait_for("CarPlay after a power cut", allows_carplay, 2)
-        properties.put("persist.ium.support", "iap1")  # CarPlay is off in the car's own settings.
-        with Car() as car, phone("apple"):
-            service.status(PUBLISHED)
-            assert car.asked == ["none"] and properties.get("persist.ium.support") == "iap1"
-    properties.put("persist.ium.support", "carplay")
+            assert "cannot be switched off in this car" in read("/run/log")
+        assert run(f"{UNINSTALL}; echo $?") == "0\n"
+    finally:
+        os.remove("/run/no-car-service")
 
 
 def main():
@@ -633,9 +682,13 @@ def main():
                 continue
             start = time.monotonic()
             print(name[5:].replace("_", " "), flush=True)
+            write("/run/android", "")
+            run(f"touch {CAR_SERVICE}; rm -f {CAR_DISABLED}")
             try:
                 test()
                 wait_for("cleanup", lambda: traces() == untouched)
+                run(UNINSTALL)
+                assert wired_carplay()[1], "wired CarPlay stays off"
                 print(f"    passed, {time.monotonic() - start:.0f} s", flush=True)
             except AssertionError as error:
                 failed += 1

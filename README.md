@@ -16,7 +16,7 @@ The phone's plan has to include hotspot use. Without it the phone still connects
 
 The car's own internet connection stays in use until the phone has shown that it passes internet on. It is back when the phone is unplugged, when its internet stops answering, or when the service is stopped.
 
-A Gen5W head unit takes every iPhone on the cable for wired CarPlay, and then the iPhone cannot share its internet. While this package is on, it does not. Wireless CarPlay works as before. An iPhone that was plugged in while the package was installed has to be unplugged once.
+A Gen5W head unit takes every iPhone on the cable for wired CarPlay, and then the iPhone cannot share its internet. This package therefore switches wired CarPlay off, and with it the music of an iPhone or iPod over USB. Wireless CarPlay works as before, also while the same iPhone shares its internet over the cable. An iPhone that was plugged in while the package was installed has to be unplugged once.
 
 USB tethering and YAWL AA Tunnel both take over the head unit's internet. Stop the tunnel's link to use USB. A phone decides which USB functions it combines, so tethering may not be available during wired projection.
 
@@ -26,7 +26,7 @@ On NEMESIS 1.18 or later, open **My Packages → YAWL USB Tether**.
 
 - **USB tethering** turns everything on or off.
 - **NEMESIS Store route** lets the Store load and check for updates over the phone.
-- **iPhone: internet instead of wired CarPlay** decides what an iPhone on the cable is for. It counts from the next time it is plugged in.
+- **iPhone: internet instead of wired CarPlay** switches the car's wired CarPlay and USB music off, or on again. An iPhone that is in wired CarPlay at that moment has to be unplugged once.
 - **Connection status** shows what the service is doing.
 
 All switches are on by default, and always on with older versions of NEMESIS.
@@ -36,7 +36,7 @@ All switches are on by default, and always on with older versions of NEMESIS.
 | Status | What to do |
 |---|---|
 | Waiting for a USB tethering connection | Turn tethering on after plugging in. Use a data cable and the data USB port. |
-| iPhone detected | Unlock it, tap Trust if it asks, and turn on Personal Hotspot. |
+| iPhone detected | It does not share its internet yet. Unlock it, tap Trust if it asks, and turn on Personal Hotspot. |
 | The car uses the iPhone for wired CarPlay | Unplug it and plug it in again. |
 | The phone passes on no internet | Turn on mobile data. Check that the plan includes hotspot. |
 | Store route unavailable | Apps are online over the phone. The log says why the Store is not. |
@@ -51,7 +51,11 @@ ip -4 route show table main
 
 The head unit's kernel has no drivers for tethering. `bin/usb-tether` speaks RNDIS, CDC NCM (NTB16), CDC ECM and Apple's USB Ethernet itself, through libusb, and joins the phone to the temporary interface `usbtether0`. It leaves USB interfaces alone that a kernel driver uses. For an iPhone, a private `usbmuxd` takes care of the Trust prompt.
 
-The car's `IpodUsbdeviceManager` tells each iPhone to become the USB host, which wired CarPlay needs. It asks the property `persist.ium.support` first, each time, and sets `sys.usb.serial` right after that. The service answers `none` as soon as the kernel reports an iPhone, and puts the old value back once the car has asked. It does not stay changed, because the car's menus look there for CarPlay too.
+The car's `IpodUsbdeviceManager` tells each iPhone to become the USB host, which wired CarPlay needs. `scripts/wired-carplay.sh` disables that one service with Android's package manager, and enables it again when the setting is turned off or the package is uninstalled. No file of the car is changed. Android remembers the switch, so that it also holds while the car starts, and stopping the package's service does not undo it. After uninstalling, wired CarPlay is back from the car's next start. If the package's files were deleted without uninstalling it, this brings it back:
+
+```sh
+pm enable com.tcc.IpodUsbdeviceManager/.service.IpodUsbdeviceManager
+```
 
 The service sleeps until the kernel or Android reports something: a USB device, a frame, a lease, a changed route, a property. Three things have no event and are timed: trying again after a failure, a phone whose internet has not answered for 10 seconds, and an iPhone's hotspot, which has to be asked every 3 seconds whether it is still on.
 
@@ -69,7 +73,7 @@ Only IPv4 is supported. An app that insists on an Android network or on one inte
 
 `python build.py` needs Docker with Linux containers. It builds the static ARMv7 programs and writes both archives to `dist/`.
 
-The tests run after that. They use a pretend phone on the kernel's virtual USB port (`vhci_hcd`, which Docker Desktop's kernel has) and KitKat's own shell and `ip`, from the system image `system-images;android-19;google_apis;x86` of the Android SDK. For their duration, the kernel's drivers do not pick up new USB devices.
+The tests run after that. They use a pretend phone on the kernel's virtual USB port (`vhci_hcd`, which Docker Desktop's kernel has), stand-ins for Android's `pm`, `am` and `dumpsys`, and KitKat's own shell and `ip`, from the system image `system-images;android-19;google_apis;x86` of the Android SDK. For their duration, the kernel's drivers do not pick up new USB devices.
 
 ```sh
 docker build --target test -t nemesis-usb-tether-test tools

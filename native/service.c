@@ -31,9 +31,6 @@ enum { SIGNALS, LEASES, DEVICES, NETWORKS, SOURCES };
 
 #define BOOTED "sys.boot_completed"
 #define PORT "/devices/virtual/android_usb/android0"  // The head unit's USB port as a device.
-#define CARPLAY "persist.ium.support"
-#define ASKED "sys.usb.serial"
-#define NO_CARPLAY "none"
 
 static struct {
     const char *base, *id;
@@ -47,7 +44,8 @@ static struct {
     char routed[40];            // The lease that network.sh has set up, or empty.
     bool stale, check, broken;  // What is set up: compare it again, ask the internet too, take it down first.
     int result;                 // How the last sync ended, or -1.
-    pid_t script, dhcp, mux, report, boot, keeper;
+    pid_t script, dhcp, mux, report, boot, wired;
+    const char *wired_carplay;  // What wired-carplay.sh was told last.
     bool carplay;               // The car has made an iPhone the USB host, for wired CarPlay.
     bool cleaning;              // The script takes everything down, or the last one did.
     int64_t retry_at;
@@ -68,8 +66,8 @@ static void unblock_signals(void) {
     sigprocmask(SIG_SETMASK, &none, NULL);
 }
 
-// NETWORK holds the cleanup back until it has ended. The others end with the service.
-enum role { NETWORK, DHCP, HELPER };
+// NETWORK holds the cleanup back until it has ended, WIRED the next service and an uninstall. The others end with this one.
+enum role { NETWORK, WIRED, DHCP, HELPER };
 
 static pid_t spawn(char *const argv[], enum role role) {
     pid_t parent = getpid(), pid = fork();
@@ -77,6 +75,7 @@ static pid_t spawn(char *const argv[], enum role role) {
     if (pid) return pid > 0 ? pid : 0;
     unblock_signals();
     if (role == NETWORK) fcntl(s.alive, F_SETFD, 0);
+    else if (role == WIRED) fcntl(s.lock, F_SETFD, 0);
     else if (prctl(PR_SET_PDEATHSIG, SIGTERM) < 0 || getppid() != parent) _exit(1);
     if (role == DHCP) {
         dup2(s.lease_pipe, LEASE_FD);
@@ -131,10 +130,10 @@ static const char *status(void) {
     if (!s.link && s.carplay)
         return s.iphone ? "The car uses the iPhone for wired CarPlay. Unplug it and plug it in again."
                         : "The car uses the iPhone for wired CarPlay.";
+    if (!*s.lease && s.usb.apple)
+        return "iPhone detected. Unlock it, tap Trust if it asks, and turn on Personal Hotspot.";
     if (!s.link) return "Waiting for a USB tethering connection.";
-    if (!*s.lease)
-        return s.usb.apple ? "iPhone detected. Unlock it, tap Trust if it asks, and turn on Personal Hotspot."
-                           : "USB detected. Waiting for an IPv4 lease.";
+    if (!*s.lease) return "USB detected. Waiting for an IPv4 lease.";
     switch (s.result) {
         case DONE:
             return s.store ? "IPv4 active. Store route published." : "IPv4 active. Store route is off.";
@@ -150,6 +149,7 @@ static void report(void) {
     const char *now = status();
     if (s.report || now == s.reported) return;
     s.reported = now;
+    say("Status: %s", now);
     FILE *file = fopen(PATH_OF("runtime/status"), "we");
     if (file) {
         fprintf(file, "%s\n", now);
@@ -172,44 +172,6 @@ static void wait_for_boot(void) {
         if (*property_get(BOOTED, value)) return;
         property_wait(serial);
     }
-}
-
-// The car's IpodUsbdeviceManager makes every iPhone that is plugged in the USB host, for wired CarPlay. Then it is no
-// device any more that could share its internet. It asks one property first whether it may, each time, and sets another
-// right after that. In between the answer is no. It must not stay so: the car's menus ask for CarPlay there as well.
-static char carplay[PROPERTY_SIZE];
-
-static void allow_carplay(int signal) {
-    (void)signal;
-    property_set(CARPLAY, carplay);
-    _exit(0);
-}
-
-static void keep_iphone(void) {
-    char value[PROPERTY_SIZE];
-    property_get(CARPLAY, carplay);
-    signal(SIGTERM, allow_carplay);
-    unblock_signals();
-    property_set(ASKED, "");
-    for (;;) {
-        uint32_t serial = property_serial();
-        if (*property_get(ASKED, value)) allow_carplay(0);
-        if (strcmp(property_get(CARPLAY, value), NO_CARPLAY)) {  // The car's settings write it too.
-            strcpy(carplay, value);
-            property_set(CARPLAY, NO_CARPLAY);
-        }
-        property_wait(serial);
-    }
-}
-
-// Power cut off while the answer was no: Android has kept it.
-static void after_power_cut(void) {
-    char value[PROPERTY_SIZE];
-    if (!strcmp(property_get(CARPLAY, value), NO_CARPLAY)) property_set(CARPLAY, "carplay");
-}
-
-static void iphone_plugged_in(void) {
-    if (s.enabled && s.iphone && !s.keeper) s.keeper = watcher(keep_iphone);
 }
 
 // --- Links and routes
@@ -352,8 +314,8 @@ static void read_signals(void) {
         else if (pid == s.mux) {
             s.mux = 0;
             s.look |= result == 0;  // It was stopped, not broken. An iPhone may be back already.
-        } else if (pid == s.keeper) {
-            s.keeper = 0;
+        } else if (pid == s.wired) {
+            s.wired = 0;
         } else if (pid == s.boot) {
             s.boot = 0;
             say("Ready");
@@ -403,9 +365,7 @@ static void read_devices(void) {
     char text[4096];
     for (ssize_t size; (size = recv(s.fds[DEVICES], text, sizeof(text), 0)) > 0 || errno == ENOBUFS;) {
         if (size > 0 && HAS("@" PORT "\0")) s.carplay = HAS("USB_STATE=CONFIGURED\0");
-        bool add = size > 0 && !strncmp(text, "add@", 4);
-        bool plug = size > 0 && (add || !strncmp(text, "remove@", 7)) && HAS("SUBSYSTEM=usb\0");
-        if (plug && add && HAS("DEVTYPE=usb_device\0") && HAS("PRODUCT=5ac/12")) iphone_plugged_in();
+        bool plug = size > 0 && (!strncmp(text, "add@", 4) || !strncmp(text, "remove@", 7)) && HAS("SUBSYSTEM=usb\0");
         if (size <= 0) read_port();
         if (plug || size <= 0) {  // Or some were lost.
             s.look = true;
@@ -418,6 +378,12 @@ static void read_devices(void) {
 
 static void settle(void) {
     if (s.boot) return;
+    const char *wired_carplay = s.enabled && s.iphone ? "off" : "on";
+    if (!s.wired && wired_carplay != s.wired_carplay) {
+        s.wired_carplay = wired_carplay;
+        s.wired = spawn((char *[]){"/system/bin/sh", PATH_OF("scripts/wired-carplay.sh"), (char *)wired_carplay, NULL},
+                        WIRED);
+    }
     if (s.retry_at && now_ms() >= s.retry_at) {
         s.retry_at = 0;
         s.stale = true;
@@ -425,9 +391,11 @@ static void settle(void) {
     if (s.link && !s.enabled) drop_link();
     if (s.look) {
         s.look = false;
-        s.usb = usb_look();
-        if (!s.iphone && !s.link && s.usb.apple) s.usb = (struct usb_state){0};
-        if (s.keeper && !s.usb.apple) kill(s.keeper, SIGTERM);
+        struct usb_state usb = usb_look();
+        if (!s.iphone && !s.link && usb.apple) usb = (struct usb_state){0};
+        if (usb.apple != s.usb.apple) say(usb.apple ? "An iPhone is plugged in" : "The iPhone has left the USB port");
+        if (usb.tethering && !s.usb.tethering) say("The phone offers its internet");
+        s.usb = usb;
         // usbmuxd handles the iPhone's Trust prompt and pairing.
         bool mux = s.enabled && s.usb.apple;
         if (mux && !s.mux) {
@@ -527,7 +495,6 @@ int clean_up(const char *base) {
     s.base = base;
     s.lock = lock(base);
     if (s.lock < 0) return 0;
-    after_power_cut();
     return take_down();
 }
 
@@ -590,17 +557,12 @@ int serve(const char *base) {
     s.lease_pipe = leases[1];
 
     char booted[PROPERTY_SIZE];
-    after_power_cut();
     read_settings();
     read_port();
     if (anything_set_up()) strcpy(s.routed, "?");  // Left by a run whose cleanup did not finish.
     s.look = true;
-    if (*property_get(BOOTED, booted)) {
-        say("Ready");
-    } else {
-        s.boot = watcher(wait_for_boot);
-        if (usb_look().apple) iphone_plugged_in();  // The car will ask when Android has started.
-    }
+    if (*property_get(BOOTED, booted)) say("Ready");
+    else s.boot = watcher(wait_for_boot);
     loop();
     return 0;
 }
