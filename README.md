@@ -48,6 +48,17 @@ ip -4 rule show
 ip -4 route show table main
 ```
 
+## Where it works
+
+In Hyundai, Ioniq, Kia and Genesis cars with a Gen5W head unit, the older (TCC897x) and the newer (TCC803x) one. How the car handles an iPhone on the cable, and what its kernel can do, was checked on a PC in these 23 versions of the car's software:
+
+| | Software |
+|---|---|
+| Hyundai | North America 260206, 260507, 260903 · Korea 260902, 261103 · Middle East 251202 · India 260430 · Brazil 260415 |
+| Ioniq | North America 230616, 231215, 250818, 260507, 260903 |
+| Kia | North America 260206, 260507, 260903 · Korea 260902 · Middle East 251202 |
+| Genesis | North America 260206, 260507, 260903 · Korea 260902 · Middle East 260326 |
+
 ## How it works
 
 The head unit's kernel has no drivers for tethering, or, depending on the version, only one for CDC NCM that nothing in the car uses. `bin/usb-tether` speaks RNDIS, CDC NCM (NTB16), CDC ECM and Apple's USB Ethernet itself, through libusb, and joins the phone to the temporary interface `usbtether0`. It leaves USB interfaces alone that another kernel driver uses. For an iPhone, a private `usbmuxd` takes care of the Trust prompt.
@@ -74,7 +85,7 @@ Only IPv4 is supported. An app that insists on an Android network or on one inte
 
 `python build.py` needs Docker with Linux containers. It builds the static ARMv7 programs and writes both archives to `dist/`.
 
-The tests run after that. They use a pretend phone on the kernel's virtual USB port (`vhci_hcd`, which Docker Desktop's kernel has), stand-ins for Android's `pm`, `am` and `dumpsys`, and KitKat's own shell and `ip`, from the system image `system-images;android-19;google_apis;x86` of the Android SDK. For their duration, the kernel's drivers do not pick up new USB devices.
+The tests run after that. They use a pretend phone on the kernel's virtual USB port (`vhci_hcd`, which Docker Desktop's kernel has), stand-ins for Android's `pm`, `am` and `dumpsys`, and KitKat's own shell and `ip`, from the system image `system-images;android-19;google_apis;x86` of the Android SDK. For their duration, the kernel's drivers do not pick up new USB devices, except in the test of its CDC NCM driver.
 
 ```sh
 docker build --target test -t nemesis-usb-tether-test tools
