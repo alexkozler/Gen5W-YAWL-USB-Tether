@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The phone's Ethernet over USB (RNDIS, CDC ECM, CDC NCM, iPhone) and a nonpersistent TAP interface.
-// The head unit's kernel has no drivers for these. Nothing here waits: the service's loop calls link_step
-// when a USB transfer has ended or the TAP has a frame.
+// The head unit's kernel has no drivers for these, or only the one for CDC NCM, which it does not use. Nothing here
+// waits: the service's loop calls link_step when a USB transfer has ended or the TAP has a frame.
 #define _GNU_SOURCE
 #include "usb-tether.h"
 
@@ -98,6 +98,15 @@ static int sysfs_hex(const char *device, const char *name) {
     return val;
 }
 
+// Interfaces that a kernel driver uses stay with it. Only cdc_ncm, which some versions of the head unit have, gives way.
+static bool available(const char *interface) {
+    char driver[256];
+    ssize_t size = readlink(sysfs(interface, "driver"), driver, sizeof(driver) - 1);
+    if (size < 0) return true;
+    driver[size] = 0;
+    return !strcmp(strrchr(driver, '/') + 1, "cdc_ncm");
+}
+
 // Reads sysfs only, so that no device is opened just to see that it is no phone.
 struct usb_state usb_look(void) {
     struct usb_state state = {0};
@@ -108,7 +117,7 @@ struct usb_state usb_look(void) {
         if (d->d_name[0] == '.') continue;
         if (!strchr(d->d_name, ':')) {
             state.apple |= is_apple(sysfs_hex(d->d_name, "idVendor"), sysfs_hex(d->d_name, "idProduct"));
-        } else if (access(sysfs(d->d_name, "driver"), F_OK) < 0) {  // Not in use by the kernel.
+        } else if (available(d->d_name)) {
             state.tethering |= protocol_of(sysfs_hex(d->d_name, "bInterfaceClass"),
                                            sysfs_hex(d->d_name, "bInterfaceSubClass"),
                                            sysfs_hex(d->d_name, "bInterfaceProtocol"), &protocol);
@@ -554,7 +563,7 @@ static bool connect_phone(struct link *l, libusb_device *dev) {
     if (!match) return false;
 
     int rc = libusb_open(dev, &l->usb);
-    // Interfaces that a kernel driver uses stay with that driver.
+    if (rc == 0 && l->protocol == NCM) libusb_set_auto_detach_kernel_driver(l->usb, 1);  // See available().
     if (rc == 0) rc = libusb_claim_interface(l->usb, l->control);
     if (rc == 0 && l->data != l->control) rc = libusb_claim_interface(l->usb, l->data);
     if (rc < 0 || !setup(l)) {

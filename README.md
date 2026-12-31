@@ -8,7 +8,8 @@ Gives a Gen5W head unit (Android 4.4.2, 32-bit ARM) the internet of a phone on a
 
 ## Install and connect
 
-1. Install the `nemesis.usb.tether` package in NEMESIS. Or extract the `YAWL-USB-Tether-…-USB.zip` archive to the root of a FAT32 or exFAT USB drive and install from the drive.
+1. Install the `yawl.usb.tether` package in NEMESIS. Or extract the `YAWL-USB-Tether-…-USB.zip` archive to the root of a FAT32 or exFAT USB drive and install from the drive.
+   Up to 0.2.3 the package's ID was `nemesis.usb.tether`. If that one is installed, uninstall it first. NEMESIS does not install them side by side.
 2. Android: connect the phone to the head unit's data USB port, then turn on **USB tethering** in its hotspot settings.
 3. iPhone: turn on **Personal Hotspot** and **Allow Others to Join**, connect and unlock the phone, and tap **Trust** if it asks. [Apple's instructions](https://support.apple.com/en-us/111785)
 
@@ -42,14 +43,14 @@ All switches are on by default, and always on with older versions of NEMESIS.
 | Store route unavailable | Apps are online over the phone. The log says why the Store is not. |
 
 ```sh
-nemesis log service nemesis.usb.tether/tether
+nemesis log service yawl.usb.tether/tether
 ip -4 rule show
 ip -4 route show table main
 ```
 
 ## How it works
 
-The head unit's kernel has no drivers for tethering. `bin/usb-tether` speaks RNDIS, CDC NCM (NTB16), CDC ECM and Apple's USB Ethernet itself, through libusb, and joins the phone to the temporary interface `usbtether0`. It leaves USB interfaces alone that a kernel driver uses. For an iPhone, a private `usbmuxd` takes care of the Trust prompt.
+The head unit's kernel has no drivers for tethering, or, depending on the version, only one for CDC NCM that nothing in the car uses. `bin/usb-tether` speaks RNDIS, CDC NCM (NTB16), CDC ECM and Apple's USB Ethernet itself, through libusb, and joins the phone to the temporary interface `usbtether0`. It leaves USB interfaces alone that another kernel driver uses. For an iPhone, a private `usbmuxd` takes care of the Trust prompt.
 
 The car's `IpodUsbdeviceManager` tells each iPhone to become the USB host, which wired CarPlay needs. `scripts/wired-carplay.sh` disables that one service with Android's package manager, and enables it again when the setting is turned off or the package is uninstalled. No file of the car is changed. Android remembers the switch, so that it also holds while the car starts, and stopping the package's service does not undo it. After uninstalling, wired CarPlay is back from the car's next start. If the package's files were deleted without uninstalling it, this brings it back:
 

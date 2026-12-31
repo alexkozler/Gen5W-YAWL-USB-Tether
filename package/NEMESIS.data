@@ -1,13 +1,14 @@
 [nemesis]
 version=1.2
-id=nemesis.usb.tether
+id=yawl.usb.tether
 name=YAWL USB Tether
 type=service
-package-version=0.2.3
-changelog="iPhone: wired CarPlay is switched off, so the cable stays free"
+package-version=0.2.4
+changelog="New ID yawl.usb.tether. Uninstall the one with the old ID first"
 short-desc="Phone internet over USB on the usbtether0 interface"
 detailed-desc="Shares the internet of an Android phone or iPhone over a USB data cable, with the phone's own USB tethering or Personal Hotspot. The phone's plan has to include hotspot use. IPv4 only. Experimental."
 os=any
+depends=!nemesis.usb.tether
 models=any
 favicon=icon.png
 preinstall=scripts/preinstall.sh

@@ -25,8 +25,8 @@ import traceback
 import properties
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP = "/data/nemesis/apps/nemesis.usb.tether"
-SETTINGS = "/data/nemesis/settings/nemesis.usb.tether"
+APP = "/data/nemesis/apps/yawl.usb.tether"
+SETTINGS = "/data/nemesis/settings/yawl.usb.tether"
 MANAGER = 10059
 PUBLISHED = "IPv4 active. Store route published."
 WAITING = "Waiting for a USB tethering connection."
@@ -354,6 +354,27 @@ def test_protocols():
             wait_for("cleanup", lambda: traces() == before)
             assert way() == "modem"
         print(f"    {protocol}: ready after {ready:.1f} s, {speed:.0f} Mbit/s through the pretend phone")
+
+
+def test_kernel_driver():
+    """Some of the cars' kernels have a driver for CDC NCM. It takes the phone first, and has to give way."""
+    driver = "/sys/bus/usb/drivers/cdc_ncm/*-1:*"
+    write(AUTOPROBE, "1")
+    try:
+        with phone():
+            wait_for("kernel driver", lambda: glob.glob(driver))
+            for _ in range(2):  # The second time after a service that was killed.
+                with Service() as service:
+                    service.status(PUBLISHED)
+                    assert not glob.glob(driver)
+                    assert connect(timeout=10)[1] == "phone"
+        with Service() as service:
+            for _ in range(5):
+                with phone():
+                    service.status(PUBLISHED)
+                service.status(WAITING)
+    finally:
+        write(AUTOPROBE, "0")
 
 
 def test_quiet():
