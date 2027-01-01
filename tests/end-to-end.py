@@ -32,21 +32,32 @@ PUBLISHED = "IPv4 active. Store route published."
 WAITING = "Waiting for a USB tethering connection."
 TAKEN = "The car uses the iPhone for wired CarPlay."
 NO_INTERNET = "The phone is connected but passes on no internet."
+BEHIND = "The phone is ready. Another connection is used first."
 AUTOPROBE = "/sys/bus/usb/drivers_autoprobe"
 SHELL = "setarch i686 -RLXZ3 /system/bin/sh"  # An old memory layout, for KitKat's programs on a new kernel.
 UNINSTALL = f"{SHELL} {APP}/scripts/preuninstall.sh"
 
 NDC = """#!/bin/dash
-# netd's answers, and which interface the apps' DNS goes to.
+# netd's answers, and KitKat's list of who asks where for names: an interface with the first and last user on each line.
 echo "$*" >> /run/ndc
+refused() { echo '400 0 Resolver command failed (Invalid argument)'; exit; }
+touch /run/dns
 case "$2:$#" in
     clearifaceforuidrange:5) [ ! -e /run/legacy-ndc ] || { echo '500 0 Wrong number of arguments to resolver'; exit; } ;;
     clearifaceforuidrange:4) [ -e /run/legacy-ndc ] || { echo '500 0 Wrong number of arguments to resolver'; exit; } ;;
 esac
-case "$*" in
-    'resolver setifaceforuidrange '*) [ ! -e /run/dns ] || { echo '400 0 failed (File exists)'; exit; }; echo "$3" > /run/dns ;;
-    'resolver clearifaceforuidrange '*2147483646*) echo '400 0 failed (Invalid argument)'; exit ;;
-    'resolver clearifaceforuidrange '*) rm -f /run/dns ;;
+case "$2" in
+    setifaceforuidrange)  # No user twice.
+        while read -r name first last; do [ "$4" -gt "$last" ] || [ "$5" -lt "$first" ] || refused; done < /run/dns
+        echo "$3 $4 $5" >> /run/dns ;;
+    clearifaceforuidrange)  # The first entry of which either end is the same.
+        [ -e /run/legacy-ndc ] || shift
+        found=
+        while read -r name first last; do
+            if [ -z "$found" ] && { [ "$first" = "$3" ] || [ "$last" = "$4" ]; }; then found=1; else echo "$name $first $last"; fi
+        done < /run/dns > /run/dns.new
+        [ "$found" ] || refused
+        mv /run/dns.new /run/dns ;;
 esac
 echo '200 0 Resolver command succeeded'
 """
@@ -251,8 +262,8 @@ class Service:
 
 
 @contextlib.contextmanager
-def phone(protocol="ncm"):
-    process = subprocess.Popen(["ip", "netns", "exec", "phone", sys.executable, f"{HERE}/phone.py", protocol])
+def phone(*kind):
+    process = subprocess.Popen(["ip", "netns", "exec", "phone", sys.executable, f"{HERE}/phone.py", *(kind or ["ncm"])])
     try:
         yield process
         assert process.poll() is None, "the phone found something wrong"
@@ -356,6 +367,18 @@ def test_protocols():
         print(f"    {protocol}: ready after {ready:.1f} s, {speed:.0f} Mbit/s through the pretend phone")
 
 
+def test_adapters():
+    """An Ethernet adapter that offers CDC too is no phone."""
+    with Service() as service:
+        for kind in ("ecm", "0bda:8153"), ("ncm", "0b95:1790"), ("ecm", "2357:0601"):
+            with phone(*kind):
+                wait_for("adapter", lambda: glob.glob("/sys/bus/usb/devices/*-1:1.1"))
+                time.sleep(1)
+                service.status(WAITING)
+                assert not os.path.exists("/sys/class/net/usbtether0")
+        assert "offers its internet" not in read("/run/log")
+
+
 def test_kernel_driver():
     """Some of the cars' kernels have a driver for CDC NCM. It takes the phone first, and has to give way."""
     driver = "/sys/bus/usb/drivers/cdc_ncm/*-1:*"
@@ -402,7 +425,7 @@ def test_takeover():
     """What goes over the phone, and what does not."""
     with connected():
         assert way() == "phone"
-        assert read("/run/dns") == "usbtether0"
+        assert read("/run/dns") == "usbtether0 0 19999"
         assert way("rmnet0") == "modem", "an app that asks for the modem gets it"
         assert way_as(MANAGER, "rmnet0") == "nobody", "Manager must not use the modem"
         assert way_as(MANAGER + 1, "rmnet0") == "modem"
@@ -550,42 +573,185 @@ def test_old_ndc():
     write("/run/legacy-ndc", "")
     try:
         with connected():
-            assert read(f"{APP}/runtime/dns") == "legacy"
+            assert read(f"{APP}/runtime/dns") == "0 19999"
         wait_for("cleanup", lambda: not read("/run/dns"))
     finally:
         os.remove("/run/legacy-ndc")
 
 
 def test_others_rules():
-    """Another package uses the same routing table, or YAWL AA Tunnel is on. It is left alone."""
+    """Another package uses the same routing table. It is left alone."""
     clean = traces()
-    for rule in "from 192.0.2.1 lookup 201", "from 192.0.2.1 lookup 197":
-        run(f"ip rule add pref 17000 {rule}")
-        rules = run("ip rule")
-        with Service() as service, phone():
-            wait_for("refusal", lambda: re.search("AA Tunnel is active|Another package", read("/run/log")))
-            time.sleep(0.5)
-            assert way() == "modem", "the car has lost its own connection"
-            assert run("ip rule") == rules and not read(f"{APP}/runtime/active"), "something was changed"
-            run("ip rule del pref 17000")
-            service.status(PUBLISHED, 5)
-        wait_for("cleanup", lambda: traces() == clean)
+    run("ip rule add pref 17000 from 192.0.2.1 lookup 201")
+    rules = run("ip rule")
+    with Service() as service, phone():
+        wait_for("refusal", lambda: "Another package" in read("/run/log"))
+        time.sleep(0.5)
+        assert way() == "modem", "the car has lost its own connection"
+        assert run("ip rule") == rules and not read(f"{APP}/runtime/active"), "something was changed"
+        run("ip rule del pref 17000")
+        service.status(PUBLISHED, 5)
+    wait_for("cleanup", lambda: traces() == clean)
 
 
-def test_tunnel_started_meanwhile():
-    """YAWL AA Tunnel takes over while the phone still has no internet. Its DNS stays when the phone's internet comes."""
-    for rule in "ip rule {} pref 17000 from 192.0.2.1 lookup 197", "true":  # Seen by its rule, or only by its DNS.
-        with Service() as service, phone():
+@contextlib.contextmanager
+def other_connection(number):
+    """Another package's internet, here by the modem. YAWL AA Tunnel's rule has the number 17690, a USB Ethernet adapter's
+    7720. Each is asked before this package's."""
+    run(f"ip route add default via 100.64.0.1 dev rmnet0 table 77; ip rule add pref {number} iif lo lookup 77")
+    try:
+        yield
+    finally:
+        run(f"ip rule del pref {number}; ip route flush table 77")
+
+
+def test_other_connection():
+    """Another package's connection goes first. The phone waits behind it, without taking anything, and follows at once."""
+    for number in 17690, 7720:
+        with Service() as service:
+            with other_connection(number), phone():
+                service.status(BEHIND)
+                time.sleep(3)
+                service.status(BEHIND)
+                assert way() == "modem" and not read("/run/dns") and "lookup 201" not in run("ip rule")
+                assert read("/run/log").count("goes first") == 1, "it does not wait for an event"
+            service.status(WAITING)
+            with phone():
+                with other_connection(number):
+                    service.status(BEHIND)
+                service.status(PUBLISHED, 2)
+                assert way() == "phone"
+
+
+def test_other_connection_meanwhile():
+    """It comes and goes while the phone is in use. Nothing is set up again, also not when the phone's internet ends."""
+    with connected() as service:
+        run(": > /run/ndc")
+        for _ in range(3):
+            with other_connection(7720):
+                service.status(BEHIND)
+                assert way() == "modem"
+            service.status(PUBLISHED, 2)
+            assert way() == "phone"
+        assert not read("/run/ndc"), "the DNS was set again"
+        with other_connection(7720):
+            service.status(BEHIND)
             with no_phone_internet():
-                service.status(NO_INTERNET)
-                run(rule.format("add"))
-                write("/run/dns", "tunnel\n")
-            wait_for("refusal", lambda: re.search("AA Tunnel is active|DNS: 400", read("/run/log")))
-            time.sleep(0.5)
-        run(UNINSTALL)
-        assert read("/run/dns") == "tunnel", "the tunnel's DNS is gone"
-        run(rule.format("del"))
-        os.remove("/run/dns")
+                assert connect()[1] == "modem"
+                time.sleep(11)
+                service.status(BEHIND)
+
+
+def test_first_in_main():
+    """The other connection is in the main table too, and checks that it is first there. It is not pushed aside, or both
+    would go on for ever. Without it the phone is first again."""
+    def first():
+        return run("ip route show table main").splitlines()[0]
+
+    other = "default via 100.64.0.9 dev rmnet0 onlink"
+    with connected() as service:
+        assert "usbtether0" in first()
+        with other_connection(7720):
+            run(f"ip route prepend {other}")
+            service.status(BEHIND)
+            time.sleep(1)
+            assert "100.64.0.9" in first(), "the other connection was pushed aside"
+            run("ip route del default dev usbtether0; ip route add 198.51.100.0/24 dev rmnet0")  # Any change.
+            time.sleep(1)
+            assert "100.64.0.9" in first(), "the other connection was pushed aside"
+            run(f"ip route del {other}")
+        service.status(PUBLISHED, 2)
+        wait_for("the phone in front", lambda: "usbtether0" in first(), 2)
+        run("ip route del 198.51.100.0/24")
+
+
+def users_by(interface):
+    return {user for name, first, last in map(str.split, read("/run/dns").splitlines()) if name == interface
+            for user in range(int(first), int(last) + 1)}
+
+
+def give_back(what):
+    """Another package gives DNS back: the lines with this go."""
+    write("/run/dns", "".join(f"{line}\n" for line in read("/run/dns").splitlines() if what not in line))
+
+
+def test_others_dns():
+    """Other packages have set the DNS of some users. They keep it, and everybody else asks over the phone."""
+    everybody = set(range(20000))
+    others = {0, 1013, MANAGER, 10051, 19999}
+    for given_back in False, True:
+        write("/run/dns", "".join(f"other0 {user} {user}\n" for user in others))
+        before = read("/run/dns")
+        with Service() as service:
+            with phone():
+                service.status(f"{PUBLISHED} Some apps' DNS")
+                assert way() == "phone"
+                assert users_by("usbtether0") == everybody - others and users_by("other0") == others
+                if given_back:  # One of them, and then the rest.
+                    give_back("other0 10051")
+                    wait_for("the first user", lambda: 10051 in users_by("usbtether0"))
+                    give_back("other0")
+                    wait_for("everybody", lambda: read(f"{APP}/runtime/status") == PUBLISHED, 40)
+                    assert users_by("usbtether0") == everybody
+            service.status(WAITING)
+            wait_for("cleanup", lambda: not users_by("usbtether0"))
+            assert read("/run/dns") == ("" if given_back else before), "somebody else's DNS is gone"
+        write("/run/dns", "")
+
+
+def test_others_dns_meanwhile():
+    """The phone's internet ends while the others' users are about to be asked for again. That does not wait."""
+    write("/run/dns", "other0 10051 10051\n")
+    with Service() as service, phone():
+        service.status(f"{PUBLISHED} Some apps' DNS")
+        time.sleep(7)  # Asked for again after 2, 6, 14 and 30 seconds.
+        with no_phone_internet():
+            ended = time.monotonic()
+            while way() != "modem":
+                assert time.monotonic() - ended < 20, "it waits for the DNS"
+            service.status(NO_INTERNET)
+        service.status(f"{PUBLISHED} Some apps' DNS", 10)
+    run(UNINSTALL)
+    write("/run/dns", "")
+
+
+def test_everybodys_dns():
+    """Another package has set it for everybody while the phone had no internet yet. It stays, and the car's connection too."""
+    with Service() as service, phone():
+        with no_phone_internet():
+            service.status(NO_INTERNET)
+            write("/run/dns", "tunnel 0 19999\n")
+        wait_for("refusal", lambda: "DNS: 400" in read("/run/log"))
+        time.sleep(0.5)
+        assert way() == "modem"
+    run(UNINSTALL)
+    assert read("/run/dns") == "tunnel 0 19999", "the tunnel's DNS is gone"
+    write("/run/dns", "")
+
+
+def test_others_numbers():
+    """Another package's rules have the same numbers. They stay, and do not keep this package from taking its own down."""
+    def rules(what):
+        for number in 17708, 17709, 17710, 32765:
+            run(f"ip rule {what} pref {number} from 192.0.2.1 lookup 78")
+
+    clean = traces()
+    for first in True, False:  # They are there before the phone, or come while it is in use.
+        if first:
+            rules("add")
+        with Service() as service:
+            with phone():
+                service.status(PUBLISHED)
+                if not first:
+                    rules("add")
+                time.sleep(0.5)
+                assert way() == "phone"
+                service.status(PUBLISHED)
+            service.status(WAITING)
+            wait_for("cleanup", lambda: not read(f"{APP}/runtime/active"))
+            assert run("ip rule").count("lookup 78") == 4, "somebody else's rule is gone"
+            rules("del")
+            assert traces() == clean
 
 
 def test_table_in_use():

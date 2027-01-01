@@ -45,7 +45,7 @@ main_is_safe() { # rules, routes
 
 modem_rules() { # rules: "from <address>" for each
     local IFS="$nl" line
-    for line in $(having "$modem_pref:" "$1"); do
+    for line in $(having "$modem_pref:" "$(having "lookup $fallback_table" "$1")"); do
         line=${line#*from }
         echo "from ${line%% *}"
     done
@@ -70,7 +70,7 @@ remove_guard() { # tool, rules
     firewall "$1" -t mangle -F "$guard" && firewall "$1" -t mangle -X "$guard"
 }
 
-publish() { # address, gateway, rules, "from <address>" of the modem
+publish() { # address, gateway, rules, "from <address>" of the modem, whether another connection goes first
     local uid main have first= tool
     uid=$(manager_uid) || { say 'Store route: NEMESIS Manager is not installed'; return 1; }
     main=$(table main) && have=$(table "$fallback_table") || return 1
@@ -78,9 +78,7 @@ publish() { # address, gateway, rules, "from <address>" of the modem
     main_is_safe "$3" "$main" || { say 'Store route: not possible with the routing rules here'; return 1; }
     if [ ! -f "$state/store" ]; then
         [ -z "$have$(table default)" ] || { say "Store route: table $fallback_table is in use"; return 1; }
-        case "$3" in *"$fallback_pref:"*|*"$modem_pref:"*|*"lookup $fallback_table"*)
-            say "Store route: another package uses rules $modem_pref and $fallback_pref"; return 1 ;;
-        esac
+        ! uses "$3" "$fallback_table" || { say "Store route: another package uses table $fallback_table"; return 1; }
         : > "$state/store" || return 1
         # What the original routes do not reach must not go on to the main table.
         first="route add unreachable default metric 2147483647 table $fallback_table
@@ -97,7 +95,8 @@ $first
 $(missing "$4" "$(modem_rules "$3")" "rule add pref $modem_pref " " lookup $fallback_table")" || return 1
     for tool in $tools; do guard_manager "$tool" "$uid" || return 1; done
 
-    [ "$(first_default)" != "$iface" ] || return 0
+    # The other one may want to be first here too. If both insisted, each would answer the other's change for ever.
+    [ -z "$5" ] && [ "$(first_default)" != "$iface" ] || return 0
     remove "route del default dev $iface table main"
     change "route prepend default via $2 dev $iface onlink src $1 metric 0 table main"
 }
@@ -114,7 +113,6 @@ route flush table $fallback_table"
     for tool in $tools; do
         rules=$(firewall "$tool" -t mangle -S) && remove_guard "$tool" "$rules" || return 1
     done
-    rules=$(ip -4 rule show) || return 1
-    case "$rules" in *"$fallback_pref:"*|*"$modem_pref:"*) return 1 ;; esac
+    rules=$(ip -4 rule show) && ! uses "$rules" "$fallback_table" || return 1
     rm -f "$state/store"
 }

@@ -2,7 +2,8 @@
 // The service. It sleeps until something happens: a USB device comes or goes, udhcpc has a lease, a script has ended,
 // a setting or one of the head unit's networks changes, the phone has data. settle() then takes the next step.
 // Until Android has started it only takes care of iPhones: 4.4's iptables has no lock, and netd still writes its rules.
-// Only what nothing reports has a time: trying again after a failure, and a phone whose internet no longer answers.
+// Only what nothing reports has a time: trying again after a failure, DNS that another package may give back, and a phone
+// whose internet no longer answers.
 #define _GNU_SOURCE
 #include "usb-tether.h"
 
@@ -26,7 +27,8 @@
 
 enum { FIRST_TABLE = 200, LAST_TABLE = 202 };  // network.sh's routing tables.
 enum { RETRY_FIRST = 2000, RETRY_LAST = 60000, SILENCE = 10000 };  // ms
-enum { DONE = 0, NO_INTERNET = 2, NO_STORE_ROUTE = 3 };  // How network.sh ends. Anything else is a failure.
+// How network.sh ends. The last three can come together. Anything else is a failure.
+enum { DONE = 0, NO_INTERNET = 2, NOT_FIRST = 4, NO_STORE_ROUTE = 8, SHARED_DNS = 16 };
 enum { SIGNALS, LEASES, DEVICES, NETWORKS, SOURCES };
 
 #define BOOTED "sys.boot_completed"
@@ -125,6 +127,15 @@ static void read_settings(void) {
     if (s.store != store) s.result = -1;  // Not done yet.
 }
 
+static bool succeeded(int result) {
+    return result >= 0 && !(result & ~(NOT_FIRST | NO_STORE_ROUTE | SHARED_DNS));
+}
+
+static bool in_use(void) { return succeeded(s.result) && !(s.result & NOT_FIRST); }
+
+#define ACTIVE(store) (s.result & SHARED_DNS ? "IPv4 active. " store " Some apps' DNS is set by another package." \
+                                             : "IPv4 active. " store)
+
 static const char *status(void) {
     if (!s.enabled) return "USB tethering is off.";
     if (!s.link && s.carplay)
@@ -134,14 +145,12 @@ static const char *status(void) {
         return "iPhone detected. Unlock it, tap Trust if it asks, and turn on Personal Hotspot.";
     if (!s.link) return "Waiting for a USB tethering connection.";
     if (!*s.lease) return "USB detected. Waiting for an IPv4 lease.";
-    switch (s.result) {
-        case DONE:
-            return s.store ? "IPv4 active. Store route published." : "IPv4 active. Store route is off.";
-        case NO_STORE_ROUTE: return "IPv4 active. Store route unavailable.";
-        case NO_INTERNET:
-            return "The phone is connected but passes on no internet. Check its mobile data and that its plan includes hotspot.";
-        default: return "Configuring IPv4 routing.";
-    }
+    if (s.result == NO_INTERNET)
+        return "The phone is connected but passes on no internet. Check its mobile data and that its plan includes hotspot.";
+    if (!succeeded(s.result)) return "Configuring IPv4 routing.";
+    if (s.result & NOT_FIRST) return "The phone is ready. Another connection is used first.";
+    if (s.result & NO_STORE_ROUTE) return ACTIVE("Store route unavailable.");
+    return s.store ? ACTIVE("Store route published.") : ACTIVE("Store route is off.");
 }
 
 // Tells NEMESIS Manager, one report at a time so that the last one stays.
@@ -237,6 +246,7 @@ static void drop_link(void) {
     s.link = NULL;
     if (s.dhcp) kill(s.dhcp, SIGTERM);
     *s.lease = 0;
+    if (succeeded(s.result)) again_now();  // What waits is only about DNS.
     s.result = -1;
     if (s.fds[NETWORKS] >= 0) close(s.fds[NETWORKS]);
     s.fds[NETWORKS] = -1;
@@ -282,13 +292,15 @@ static void network_done(int result) {
         else *s.routed = 0;
         return;
     }
-    if (s.link) link_forgive(s.link);
+    if (s.link && !in_use()) link_forgive(s.link);  // What was sent before does not count.
+    bool worked = succeeded(s.result), works = succeeded(result);
     s.result = strcmp(s.routed, s.lease) ? -1 : result;  // Not that of a lease that has come meanwhile.
-    if (result == DONE || result == NO_STORE_ROUTE) {
-        again_now();
-    } else {
+    if (works != worked || (works && !(result & SHARED_DNS))) again_now();
+    if (!works) {
         s.broken = result != NO_INTERNET;
         again_later();
+    } else if (result & SHARED_DNS && s.retry_delay < RETRY_LAST) {
+        again_later();  // Only for a minute: some packages keep an app's DNS for good.
     }
 }
 
@@ -413,7 +425,7 @@ static void settle(void) {
     if (s.script) return;
     if (*s.routed && (s.broken || strcmp(s.routed, s.lease))) {
         if (!s.cleaning || !s.retry_at) run_network(true);  // Only a cleanup that has failed waits.
-    } else if (s.retry_at) {
+    } else if (s.retry_at && !succeeded(s.result)) {
         return;
     } else if (*s.lease && s.stale) {
         run_network(false);
@@ -427,7 +439,7 @@ static int time_left(void) {
     if (s.link) {
         int64_t link = link_due(s.link);
         if (link && (!due || link < due)) due = link;
-        int64_t silent = !s.script && (s.result == DONE || s.result == NO_STORE_ROUTE) ? link_unanswered(s.link) : 0;
+        int64_t silent = !s.script && in_use() ? link_unanswered(s.link) : 0;
         if (silent) {
             silent += SILENCE;
             if (now >= silent) {

@@ -10,7 +10,10 @@
 #   0  done
 #   1  failed: "down" has to follow
 #   2  the phone passes on no internet: the car has its own connection
-#   3  done, but the Store route is not possible here
+# or with the sum of
+#   4  another connection goes before the phone
+#   8  the Store route is not possible here
+#  16  other packages have chosen some users' DNS
 export PATH=/sbin:/vendor/bin:/system/sbin:/system/bin:/system/xbin
 base=$1 action=$2
 shift 2
@@ -19,6 +22,7 @@ usb=$base/bin/usb-tether
 iface=usbtether0
 source_table=200 source_pref=17709  # What has the phone's address. The internet check too.
 public_table=201 public_pref=17710  # All public traffic, once the check has passed.
+# Our rules are known by their table: others may use the same numbers, and are asked first then.
 nl='
 '
 set -f
@@ -69,6 +73,16 @@ remove() { # the same for what may have gone already, with the interface for exa
     for line in $1; do IFS=' '; ip -4 $line >/dev/null 2>&1; done
 }
 
+uses() { # rules, table
+    case "$1 " in *"lookup $2"[!0-9]*) ;; *) return 1 ;; esac
+}
+
+leads() { # "from <address>", or nothing: whether the internet is reached over the phone
+    route=$(ip -4 route get 1.1.1.1 "$@" 2>&1)
+    route=${route%%"$nl"*}
+    case "$route " in *" dev $iface "*) ;; *) return 1 ;; esac
+}
+
 # --- Firewall
 
 # A write fails when netd or another package writes at the same moment. Then it is not in, and is done again.
@@ -108,18 +122,46 @@ resolver() { # Success is only in the text of the answer.
     case "$answer" in 200\ *) return 0 ;; *) return 1 ;; esac
 }
 
+# Android keeps one choice for each user, and refuses a range in which another package has made one. Then each half is
+# asked for, until only those users are left out. runtime/dns has what was given, as the command that ends it wants it.
+claim() { # first user, last user
+    local middle
+    if resolver setifaceforuidrange "$iface" "$1" "$2"; then
+        echo "$form$1 $2" >> "$state/dns"
+    elif [ "$1" != "$2" ]; then
+        middle=$((($1 + $2) / 2))
+        claim "$1" "$middle" && claim $((middle + 1)) "$2"
+    else
+        others="$others$1 " count=$((count + 1))
+        [ "$count" -le 50 ]  # More than that is a package that has chosen for everybody.
+    fi
+}
+
+claim_users() { # users, or ranges of them as first-last
+    local range form count=0
+    # KitKat came with two forms of the command that ends this. An unused UID range shows which one is here.
+    resolver clearifaceforuidrange "$iface" 2147483646 2147483646
+    case "$answer" in *'Wrong number of arguments'*) form= ;; *) form="$iface " ;; esac
+    others=
+    for range in $1; do
+        claim "${range%-*}" "${range#*-}" || { say "DNS: $answer"; return 1; }
+    done
+    [ -z "$others" ] || [ "$others" = "$1 " ] || say "DNS: other packages have chosen for the users $others"
+    echo "$others" > "$state/others"
+}
+
 give_dns_back() {
-    local mode
+    local range
     [ -f "$state/dns" ] || return 0
-    read -r mode < "$state/dns"
-    if [ "$mode" = legacy ]; then resolver clearifaceforuidrange 0 19999
-    else resolver clearifaceforuidrange "$iface" 0 19999; fi
-    case "$answer" in
-        200\ *|*'Invalid argument'*|*'No such file'*) ;;  # The last two: there is none.
-        *) say "DNS: $answer"; return 1 ;;
-    esac
+    while read -r range; do
+        resolver clearifaceforuidrange $range
+        case "$answer" in
+            200\ *|*'Invalid argument'*|*'No such file'*) ;;  # The last two: there is none.
+            *) say "DNS: $answer"; return 1 ;;
+        esac
+    done < "$state/dns"
     resolver flushif "$iface"
-    rm -f "$state/dns"
+    rm -f "$state/dns" "$state/others"
 }
 
 # --- Steps
@@ -130,10 +172,9 @@ give_dns_back() {
 prepare() { # address, gateway
     local rules route boot
     rules=$(ip -4 rule show) || return 1
-    case "$rules" in
-        *"$source_pref:"*|*"$public_pref:"*|*"lookup $source_table"*|*"lookup $public_table"*)
-            say "Another package uses routing tables $source_table and $public_table"; return 1 ;;
-    esac
+    if uses "$rules" "$source_table" || uses "$rules" "$public_table"; then
+        say "Another package uses routing tables $source_table and $public_table"; return 1
+    fi
     [ -z "$(table "$source_table")$(table "$public_table")" ] || {
         say "Routing tables $source_table and $public_table are in use"; return 1; }
     route=$(ip -4 route get "$1" 2>/dev/null)
@@ -149,63 +190,60 @@ rule add pref $source_pref from $1/32 lookup $source_table"
 
 # Public traffic and DNS go to the phone. What the head unit passes on for others (iif is not lo) does not.
 take_over() { # address, gateway, networks to leave out, resolvers
-    local mode=range route
     resolver setifdns "$iface" '' $4 || { say "DNS: $answer"; return 1; }
-    # KitKat came with two forms of the command that ends this. An unused UID range shows which one is here.
-    resolver clearifaceforuidrange "$iface" 2147483646 2147483646
-    case "$answer" in *'Wrong number of arguments'*) mode=legacy ;; esac
-    echo "$mode" > "$state/dns" || return 1
-    resolver setifaceforuidrange "$iface" 0 19999 || {
-        rm -f "$state/dns"  # It is somebody else's, and stays so.
-        say "DNS: $answer"; return 1; }
+    : > "$state/dns" && claim_users 0-19999 || return 1
     resolver flushif "$iface"
     change "route add default via $2 dev $iface onlink src $1 table $public_table
 $(missing "$3" '' 'route replace ' " table $public_table")
 rule add pref $public_pref iif lo lookup $public_table" || return 1
-    route=$(ip -4 route get "${4%% *}") || return 1
-    case "$route " in *" dev $iface "*) return 0 ;; esac
-    say "Another route has priority: $route"
-    return 1
+    leads || { say "The internet is not reached over the phone: $route"; return 1; }
 }
-
-carried() { case "$1" in *"$public_pref:"*) ;; *) return 1 ;; esac; } # rules
 
 # The car has its own connection again. The phone's address stays, for the next check.
 give_back() { # rules
-    unpublish || return 1
-    if carried "$1"; then remove "rule del pref $public_pref lookup $public_table
+    local failed=0
+    unpublish || failed=1  # The apps' DNS does not wait for that.
+    if uses "$1" "$public_table"; then remove "rule del pref $public_pref lookup $public_table
 route flush table $public_table"; fi
-    give_dns_back
+    give_dns_back && return "$failed"
 }
 
 sync() { # address, gateway, Store route, check
-    local rules networks leave_out have resolvers
+    local rules networks leave_out have resolvers route others= carried=1 behind= result=0
     [ -f "$state/active" ] || prepare "$1" "$2" || return 1
     rules=$(ip -4 rule show) && networks=$("$usb" --networks) && open_input || return 1
-    case "$rules" in *"$source_pref:"*) ;; *) say 'The routing rule has gone'; return 1 ;; esac
+    uses "$rules" "$source_table" || { say 'The routing rule has gone'; return 1; }
+    uses "$rules" "$public_table" || carried=
     leave_out=$(having 'throw ' "$networks")
-    if ! carried "$rules"; then
-        case "$rules" in *'lookup 197'*) say 'YAWL AA Tunnel is active. Stop its link to use USB.'; return 1 ;; esac
-    fi
 
-    if [ -n "$4" ] || ! carried "$rules"; then
+    # What is set up already stays so behind another connection. Otherwise all is left to that one until it goes.
+    if ! leads from "$1"; then
+        case "$(table "$source_table")" in *default*) ;; *) say 'The route to the phone has gone'; return 1 ;; esac
+        say "Another connection goes first: $route"
+        [ -n "$carried" ] || return 4
+        behind=1 result=4
+    elif [ -n "$4" ] || [ -z "$carried" ]; then
         resolvers=$("$usb" --check "$1") || { give_back "$rules" && return 2; return 1; }
     fi
-    if carried "$rules"; then
+    if [ -n "$carried" ]; then
         have=$(table "$public_table") || return 1
         case "$have" in *"default via $2 dev $iface"*) ;; *) say 'The route to the phone has gone'; return 1 ;; esac
         change "$(missing "$leave_out" "$have" 'route replace ' " table $public_table")" || return 1
         remove "$(missing "$(having 'throw ' "$have")" "$leave_out" 'route del ' " table $public_table")"
+        read -r others < "$state/others"
+        [ -z "$others" ] || claim_users "$others" || return 1
     else
         take_over "$1" "$2" "$leave_out" "$resolvers" && rules=$(ip -4 rule show) || return 1
     fi
+    [ -z "$others" ] || result=$((result + 16))
 
     if [ "$3" = 1 ]; then
-        publish "$1" "$2" "$rules" "$(having 'from ' "$networks")" && return 0
-        unpublish && return 3
-        return 1
+        [ -z "$behind" ] || [ -f "$state/store" ] || return "$result"
+        publish "$1" "$2" "$rules" "$(having 'from ' "$networks")" "$behind" && return "$result"
+        result=$((result + 8))
     fi
-    unpublish
+    unpublish && return "$result"
+    return 1
 }
 
 down() {
@@ -214,7 +252,7 @@ down() {
     read -r boot < /proc/sys/kernel/random/boot_id
     read -r active address < "$state/active"
     if [ "$active" != "$boot" ]; then  # The restart has taken everything down.
-        rm -f "$state/active" "$state/dns" "$state/store"
+        rm -f "$state/active" "$state/dns" "$state/others" "$state/store"
         return 0
     fi
     rules=$(ip -4 rule show) && give_back "$rules" || return 1
@@ -225,10 +263,10 @@ addr del $address/32 dev $iface"
     rules=$(firewall iptables -S INPUT) || return 1
     delete_rules iptables filter "$(having " -i $iface " "$rules")"
 
-    rules=$(ip -4 rule show)$(firewall iptables -S INPUT) || return 1
-    case "$rules" in
-        *"$source_pref:"*|*"$public_pref:"*|*" -i $iface "*) say 'Something is left'; return 1 ;;
-    esac
+    rules=$(ip -4 rule show)$nl$(firewall iptables -S INPUT) || return 1
+    if uses "$rules" "$source_table" || uses "$rules" "$public_table" || [ -n "$(having " -i $iface " "$rules")" ]; then
+        say 'Something is left'; return 1
+    fi
     rm -f "$state/active"
 }
 

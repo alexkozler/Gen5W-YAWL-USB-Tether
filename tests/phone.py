@@ -3,7 +3,7 @@
 """A pretend phone on the kernel's virtual USB port (vhci_hcd, USB/IP). It stays plugged in until it is stopped.
 
 It checks every block that arrives, and passes the frames on to a TAP interface in its own network namespace.
-Usage: phone.py ncm|ecm|rndis|apple|apple-ncm [log]
+Usage: phone.py ncm|ecm|rndis|apple|apple-ncm [vendor:product]
 """
 import contextlib
 import fcntl
@@ -276,4 +276,7 @@ def serve_dhcp():
 
 
 if __name__ == "__main__":
-    Phone({"ncm": Ncm, "ecm": Ecm, "rndis": Rndis, "apple": Apple, "apple-ncm": AppleNcm}[sys.argv[1]]()).run()
+    chosen = {"ncm": Ncm, "ecm": Ecm, "rndis": Rndis, "apple": Apple, "apple-ncm": AppleNcm}[sys.argv[1]]()
+    if sys.argv[2:]:
+        chosen.ids = [int(number, 16) for number in sys.argv[2].split(":")]
+    Phone(chosen).run()

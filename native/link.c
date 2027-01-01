@@ -73,6 +73,12 @@ static bool is_apple(int vendor, int product) {
     return vendor == 0x05ac && product >= 0x1290 && product <= 0x12bf;
 }
 
+// Ethernet adapters that speak CDC as well as their own protocol. They are no phones, and another package may use them.
+static bool is_adapter(int vendor, int product) {
+    return vendor == 0x0b95 || vendor == 0x0bda ||    // ASIX, Realtek.
+           (vendor == 0x2357 && product == 0x0601);   // TP-Link UE300.
+}
+
 static bool protocol_of(int cls, int sub, int p, enum protocol *protocol) {
     if (cls == 255 && sub == 253 && p == 1) *protocol = APPLE;
     else if ((cls == 0xe0 && sub == 1 && p == 3) || (cls == 2 && sub == 2 && p == 0xff) ||
@@ -120,7 +126,8 @@ struct usb_state usb_look(void) {
         } else if (available(d->d_name)) {
             state.tethering |= protocol_of(sysfs_hex(d->d_name, "bInterfaceClass"),
                                            sysfs_hex(d->d_name, "bInterfaceSubClass"),
-                                           sysfs_hex(d->d_name, "bInterfaceProtocol"), &protocol);
+                                           sysfs_hex(d->d_name, "bInterfaceProtocol"), &protocol) &&
+                               !is_adapter(sysfs_hex(d->d_name, "../idVendor"), sysfs_hex(d->d_name, "../idProduct"));
         }
     }
     closedir(devices);
@@ -556,8 +563,8 @@ static bool connect_phone(struct link *l, libusb_device *dev) {
     static const char *const names[] = {"Android RNDIS", "USB CDC ECM", "Android CDC NCM", "iPhone USB"};
     struct libusb_device_descriptor desc;
     struct libusb_config_descriptor *cfg;
-    if (libusb_get_device_descriptor(dev, &desc) < 0 || libusb_get_active_config_descriptor(dev, &cfg) < 0)
-        return false;
+    if (libusb_get_device_descriptor(dev, &desc) < 0 || is_adapter(desc.idVendor, desc.idProduct) ||
+        libusb_get_active_config_descriptor(dev, &cfg) < 0) return false;
     bool match = describe(cfg, is_apple(desc.idVendor, desc.idProduct), l);
     libusb_free_config_descriptor(cfg);
     if (!match) return false;
